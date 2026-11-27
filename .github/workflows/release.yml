@@ -27,7 +27,10 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y pkg-config ninja-build \
-            libavformat-dev libavcodec-dev libavutil-dev libswscale-dev libswresample-dev
+            libavformat-dev libavcodec-dev libavutil-dev libswscale-dev libswresample-dev \
+            libgl1-mesa-dev libxkbcommon-x11-0 libpulse-dev libxcb-cursor0 \
+            libxcb-icccm4 libxcb-image0 libxcb-keysyms1 libxcb-randr0 \
+            libxcb-render-util0 libxcb-shape0
 
       - name: Install macOS dependencies
         if: runner.os == 'macOS'
@@ -55,6 +58,7 @@ jobs:
           version: 6.11.2
           modules: qtmultimedia
           cache: true
+          install-deps: false
 
       - name: Configure and build (Windows)
         if: runner.os == 'Windows'
@@ -108,7 +112,7 @@ jobs:
 
   publish:
     name: Attach builds to GitHub Release
-    needs: build
+    needs: [build, fedora-rpm]
     runs-on: ubuntu-24.04
     steps:
       - name: Download platform builds
@@ -122,3 +126,44 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           RELEASE_TAG: ${{ github.event.release.tag_name }}
         run: gh release upload "$RELEASE_TAG" dist/* --repo "$GITHUB_REPOSITORY" --clobber
+
+  fedora-rpm:
+    name: Build Fedora RPM
+    runs-on: ubuntu-24.04
+    container: fedora:latest
+    steps:
+      - name: Install Fedora build dependencies
+        run: |
+          dnf install -y cmake gcc-c++ ninja-build pkgconf-pkg-config rpm-build git nodejs \
+            ffmpeg-free-devel mesa-libGL-devel libxkbcommon-x11 pulseaudio-libs-devel \
+            libxcb-devel xcb-util-cursor xcb-util-wm xcb-util-image xcb-util-keysyms \
+            xcb-util-renderutil xcb-util-shape
+
+      - name: Check out source and submodules
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Install Qt 6.11.2
+        uses: jurplel/install-qt-action@v4
+        with:
+          version: 6.11.2
+          modules: qtmultimedia
+          cache: true
+          install-deps: false
+
+      - name: Configure, build, and package RPM
+        run: |
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCPACK_GENERATOR=RPM
+          cmake --build build --parallel 2
+          mkdir -p dist
+          cpack --config build/CPackConfig.cmake -G RPM -B dist
+          mv dist/*.rpm "dist/SimpliFX-${GITHUB_REF_NAME}-fedora-x86_64.rpm"
+
+      - name: Upload Fedora RPM artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: SimpliFX-Fedora
+          path: dist/SimpliFX-${{ github.event.release.tag_name }}-fedora-x86_64.rpm
+          if-no-files-found: error
+          retention-days: 7

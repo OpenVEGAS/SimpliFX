@@ -38,3 +38,17 @@ endif()
 target_link_libraries(SimpliFX PRIVATE Qt6::Widgets Qt6::Multimedia Qt6::Concurrent PkgConfig::FFMPEG signalsmith-stretch)
 target_compile_definitions(SimpliFX PRIVATE QT_NO_CAST_FROM_ASCII QT_NO_CAST_TO_ASCII)
 
+include(GNUInstallDirs)
+install(TARGETS SimpliFX
+    BUNDLE DESTINATION .
+    RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR}
+)
+
+set(CPACK_PACKAGE_NAME "SimpliFX")
+set(CPACK_PACKAGE_VENDOR "SimpliFX Contributors")
+set(CPACK_PACKAGE_DESCRIPTION_SUMMARY "A simple video editor")
+set(CPACK_PACKAGE_VERSION ${PROJECT_VERSION})
+set(CPACK_PACKAGE_CONTACT "SimpliFX contributors")
+set(CPACK_RPM_PACKAGE_LICENSE "MIT")
+include(CPack)
+
