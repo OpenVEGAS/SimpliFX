@@ -1,0 +1,855 @@
+#include "media_engine.h"
+
+#include <signalsmith-stretch/signalsmith-stretch.h>
+
+#include <QFile>
+#include <QFileInfo>
+#include <QPainter>
+
+extern "C" {
+#include <libavcodec/avcodec.h>
+#include <libavformat/avformat.h>
+#include <libavutil/channel_layout.h>
+#include <libavutil/error.h>
+#include <libavutil/imgutils.h>
+#include <libavutil/mathematics.h>
+#include <libavutil/opt.h>
+#include <libavutil/samplefmt.h>
+#include <libswresample/swresample.h>
+#include <libswscale/swscale.h>
+}
+
+#include <algorithm>
+#include <cmath>
+#include <memory>
+
+namespace simpli {
+namespace {
+
+QString ffmpegError(int code)
+{
+    char message[AV_ERROR_MAX_STRING_SIZE] = {};
+    av_strerror(code, message, sizeof(message));
+    return QString::fromUtf8(message);
+}
+
+struct InputFile {
+    AVFormatContext *format = nullptr;
+    ~InputFile() { avformat_close_input(&format); }
+};
+
+struct Decoder {
+    AVCodecContext *context = nullptr;
+    ~Decoder() { avcodec_free_context(&context); }
+};
+
+struct Frame {
+    AVFrame *value = av_frame_alloc();
+    ~Frame() { av_frame_free(&value); }
+};
+
+struct Packet {
+    AVPacket *value = av_packet_alloc();
+    ~Packet() { av_packet_free(&value); }
+};
+
+bool openInput(const QString &path, InputFile &input, QString *error)
+{
+    const QByteArray nativePath = QFile::encodeName(path);
+    int result = avformat_open_input(&input.format, nativePath.constData(), nullptr, nullptr);
+    if (result < 0) {
+        if (error) *error = QStringLiteral("FFmpeg could not open media: %1").arg(ffmpegError(result));
+        return false;
+    }
+    result = avformat_find_stream_info(input.format, nullptr);
+    if (result < 0) {
+        if (error) *error = QStringLiteral("FFmpeg could not read stream information: %1").arg(ffmpegError(result));
+        return false;
+    }
+    return true;
+}
+
+bool openDecoder(AVFormatContext *format, AVMediaType type, int &streamIndex, Decoder &decoder, QString *error)
+{
+    streamIndex = av_find_best_stream(format, type, -1, -1, nullptr, 0);
+    if (streamIndex < 0) {
+        if (error) *error = type == AVMEDIA_TYPE_VIDEO ? QStringLiteral("This file has no video stream.") : QStringLiteral("This file has no audio stream.");
+        return false;
+    }
+    AVStream *stream = format->streams[streamIndex];
+    const AVCodec *codec = avcodec_find_decoder(stream->codecpar->codec_id);
+    if (!codec) {
+        if (error) *error = QStringLiteral("No FFmpeg decoder is available for this stream.");
+        return false;
+    }
+    decoder.context = avcodec_alloc_context3(codec);
+    if (!decoder.context) {
+        if (error) *error = QStringLiteral("Could not allocate the FFmpeg decoder.");
+        return false;
+    }
+    int result = avcodec_parameters_to_context(decoder.context, stream->codecpar);
+    if (result >= 0) result = avcodec_open2(decoder.context, codec, nullptr);
+    if (result < 0) {
+        if (error) *error = QStringLiteral("Could not start the FFmpeg decoder: %1").arg(ffmpegError(result));
+        return false;
+    }
+    return true;
+}
+
+} // namespace
+
+MediaInfo MediaEngine::inspect(const QString &path)
+{
+    MediaInfo info;
+    info.path = path;
+    InputFile input;
+    if (!openInput(path, input, nullptr)) return info;
+    if (input.format->duration != AV_NOPTS_VALUE) info.durationUs = input.format->duration;
+    if (input.format->iformat && input.format->iformat->name) info.format = QString::fromLatin1(input.format->iformat->name);
+    for (unsigned int i = 0; i < input.format->nb_streams; ++i) {
+        const AVCodecParameters *parameters = input.format->streams[i]->codecpar;
+        if (parameters->codec_type == AVMEDIA_TYPE_VIDEO && !info.hasVideo) {
+            info.hasVideo = true;
+            info.width = parameters->width;
+            info.height = parameters->height;
+        } else if (parameters->codec_type == AVMEDIA_TYPE_AUDIO && !info.hasAudio) {
+            info.hasAudio = true;
+            info.audioChannels = parameters->ch_layout.nb_channels;
+            info.audioSampleRate = parameters->sample_rate;
+        }
+    }
+    return info;
+}
+
+QImage MediaEngine::decodeFirstVideoFrame(const QString &path)
+{
+    return decodeVideoFrame(path, 0);
+}
+
+QImage MediaEngine::decodeVideoFrame(const QString &path, qint64 timestampUs)
+{
+    InputFile input;
+    if (!openInput(path, input, nullptr)) return {};
+    int videoIndex = -1;
+    Decoder decoder;
+    if (!openDecoder(input.format, AVMEDIA_TYPE_VIDEO, videoIndex, decoder, nullptr)) return {};
+    AVStream *videoStream = input.format->streams[videoIndex];
+    const int64_t targetTimestamp = av_rescale_q(std::max<qint64>(0, timestampUs), AV_TIME_BASE_Q, videoStream->time_base);
+    if (timestampUs > 0) {
+        if (av_seek_frame(input.format, videoIndex, targetTimestamp, AVSEEK_FLAG_BACKWARD) < 0) return {};
+        avcodec_flush_buffers(decoder.context);
+    }
+    Frame frame;
+    Packet packet;
+    if (!frame.value || !packet.value) return {};
+    int result = AVERROR_EOF;
+    bool found = false;
+    while ((result = av_read_frame(input.format, packet.value)) >= 0 && !found) {
+        if (packet.value->stream_index == videoIndex) {
+            result = avcodec_send_packet(decoder.context, packet.value);
+            av_packet_unref(packet.value);
+            if (result < 0 && result != AVERROR(EAGAIN)) return {};
+            while ((result = avcodec_receive_frame(decoder.context, frame.value)) == 0) {
+                const int64_t frameTimestamp = frame.value->best_effort_timestamp;
+                if (timestampUs <= 0 || frameTimestamp == AV_NOPTS_VALUE || frameTimestamp >= targetTimestamp) {
+                    found = true;
+                    break;
+                }
+                av_frame_unref(frame.value);
+            }
+            if (!found && result != AVERROR(EAGAIN) && result != AVERROR_EOF) return {};
+        } else {
+            av_packet_unref(packet.value);
+        }
+    }
+    if (!found && result < 0) {
+        avcodec_send_packet(decoder.context, nullptr);
+        while ((result = avcodec_receive_frame(decoder.context, frame.value)) == 0) {
+            const int64_t frameTimestamp = frame.value->best_effort_timestamp;
+            if (timestampUs <= 0 || frameTimestamp == AV_NOPTS_VALUE || frameTimestamp >= targetTimestamp) {
+                found = true;
+                break;
+            }
+            av_frame_unref(frame.value);
+        }
+    }
+    if (!found) return {};
+    QImage image(frame.value->width, frame.value->height, QImage::Format_RGBA8888);
+    SwsContext *scaler = sws_getContext(frame.value->width, frame.value->height,
+        static_cast<AVPixelFormat>(frame.value->format), frame.value->width, frame.value->height,
+        AV_PIX_FMT_RGBA, SWS_BILINEAR, nullptr, nullptr, nullptr);
+    if (!scaler) return {};
+    uint8_t *destination[4] = {image.bits(), nullptr, nullptr, nullptr};
+    int destinationStride[4] = {static_cast<int>(image.bytesPerLine()), 0, 0, 0};
+    sws_scale(scaler, frame.value->data, frame.value->linesize, 0, frame.value->height, destination, destinationStride);
+    sws_freeContext(scaler);
+    return image;
+}
+
+QImage MediaEngine::applyVideoEffects(const QImage &source, const std::vector<VideoEffect> &effects)
+{
+    if (source.isNull()) return {};
+    QImage image = source.convertToFormat(QImage::Format_ARGB32);
+    const int width = image.width();
+    const int height = image.height();
+    for (const VideoEffect &effect : effects) {
+        if (effect.type == QStringLiteral("HSL Adjust")) {
+            for (int y = 0; y < height; ++y) {
+                auto *line = reinterpret_cast<QRgb *>(image.scanLine(y));
+                for (int x = 0; x < width; ++x) {
+                    QColor color = QColor::fromRgba(line[x]);
+                    float hue = 0, saturation = 0, lightness = 0, alpha = 0;
+                    color.getHslF(&hue, &saturation, &lightness, &alpha);
+                    if (hue >= 0) hue = std::fmod(hue + effect.hue, 1.0);
+                    line[x] = QColor::fromHslF(hue, std::clamp(saturation * effect.saturation, 0.0, 1.0),
+                        std::clamp(lightness * effect.luminance, 0.0, 1.0), alpha).rgba();
+                }
+            }
+        } else if (effect.type == QStringLiteral("Invert")) {
+            const double mix = std::clamp(effect.blend, 0.0, 1.0);
+            for (int y = 0; y < height; ++y) {
+                auto *line = reinterpret_cast<QRgb *>(image.scanLine(y));
+                for (int x = 0; x < width; ++x) {
+                    const QRgb pixel = line[x];
+                    const int r = qRed(pixel), g = qGreen(pixel), b = qBlue(pixel);
+                    line[x] = qRgba(qRound(r * (1 - mix) + (255 - r) * mix),
+                        qRound(g * (1 - mix) + (255 - g) * mix),
+                        qRound(b * (1 - mix) + (255 - b) * mix), qAlpha(pixel));
+                }
+            }
+        } else if (effect.type == QStringLiteral("Swirl")) {
+            const QImage copy = image.copy();
+            const double centerX = std::clamp(effect.centerX, 0.0, 1.0) * (width - 1);
+            const double centerY = std::clamp(effect.centerY, 0.0, 1.0) * (height - 1);
+            const double radiusX = std::max(1.0, (width - 1) * 0.5 * std::clamp(effect.scaleX, 0.05, 1.0));
+            const double scaleY = effect.proportional ? effect.scaleX : effect.scaleY;
+            const double radiusY = std::max(1.0, (height - 1) * 0.5 * std::clamp(scaleY, 0.05, 1.0));
+            for (int y = 0; y < height; ++y) {
+                auto *destination = reinterpret_cast<QRgb *>(image.scanLine(y));
+                for (int x = 0; x < width; ++x) {
+                    const double nx = (x - centerX) / radiusX;
+                    const double ny = (y - centerY) / radiusY;
+                    const double radius = std::sqrt(nx * nx + ny * ny);
+                    if (radius >= 1.0) continue;
+                    const double angle = effect.amount * 3.141592653589793 * (1.0 - radius) * (1.0 - radius);
+                    const double sourceX = centerX + (nx * std::cos(angle) - ny * std::sin(angle)) * radiusX;
+                    const double sourceY = centerY + (nx * std::sin(angle) + ny * std::cos(angle)) * radiusY;
+                    const int sx = std::clamp(qRound(sourceX), 0, width - 1);
+                    const int sy = std::clamp(qRound(sourceY), 0, height - 1);
+                    destination[x] = reinterpret_cast<const QRgb *>(copy.constScanLine(sy))[sx];
+                }
+            }
+        } else if (effect.type == QStringLiteral("Wave")) {
+            const QImage copy = image.copy();
+            const double twoPi = 6.283185307179586;
+            const double verticalWaves = std::clamp(effect.verticalWaves, 0.0, 32.0);
+            const double horizontalWaves = std::clamp(effect.horizontalWaves, 0.0, 32.0);
+            const double verticalAmplitude = std::clamp(effect.verticalAmplitude, 0.0, 0.5) * height;
+            const double horizontalAmplitude = std::clamp(effect.horizontalAmplitude, 0.0, 0.5) * width;
+            for (int y = 0; y < height; ++y) {
+                auto *destination = reinterpret_cast<QRgb *>(image.scanLine(y));
+                const double horizontalShift = horizontalAmplitude * std::sin((height > 1 ? double(y) / (height - 1) : 0.0) * horizontalWaves * twoPi + effect.horizontalPhase);
+                for (int x = 0; x < width; ++x) {
+                    const double verticalShift = verticalAmplitude * std::sin((width > 1 ? double(x) / (width - 1) : 0.0) * verticalWaves * twoPi + effect.verticalPhase);
+                    const int sx = std::clamp(qRound(x + horizontalShift), 0, width - 1);
+                    const int sy = std::clamp(qRound(y + verticalShift), 0, height - 1);
+                    destination[x] = reinterpret_cast<const QRgb *>(copy.constScanLine(sy))[sx];
+                }
+            }
+        } else if (effect.type == QStringLiteral("Mirror")) {
+            const QImage copy = image.copy();
+            const double centerX = std::clamp(effect.centerX, 0.0, 1.0) * (width - 1);
+            const double centerY = std::clamp(effect.centerY, 0.0, 1.0) * (height - 1);
+            const double angle = effect.angle * 3.141592653589793 / 180.0;
+            const double normalX = std::cos(angle);
+            const double normalY = std::sin(angle);
+            const QRgb background = effect.background.rgba();
+            for (int y = 0; y < height; ++y) {
+                auto *destination = reinterpret_cast<QRgb *>(image.scanLine(y));
+                for (int x = 0; x < width; ++x) {
+                    const double dx = x - centerX;
+                    const double dy = y - centerY;
+                    const double distance = dx * normalX + dy * normalY;
+                    const double sourceX = distance < 0.0 ? x - 2.0 * distance * normalX : x;
+                    const double sourceY = distance < 0.0 ? y - 2.0 * distance * normalY : y;
+                    const int sx = qRound(sourceX);
+                    const int sy = qRound(sourceY);
+                    destination[x] = sx >= 0 && sx < width && sy >= 0 && sy < height
+                        ? reinterpret_cast<const QRgb *>(copy.constScanLine(sy))[sx] : background;
+                }
+            }
+        } else if (effect.type == QStringLiteral("Pinch/Punch")) {
+            const QImage copy = image.copy();
+            const double centerX = std::clamp(effect.centerX, 0.0, 1.0) * (width - 1);
+            const double centerY = std::clamp(effect.centerY, 0.0, 1.0) * (height - 1);
+            const double radiusX = std::max(1.0, (width - 1) * 0.5 * std::clamp(effect.scaleX, 0.0, 1.0));
+            const double scaleY = effect.proportional ? effect.scaleX : effect.scaleY;
+            const double radiusY = std::max(1.0, (height - 1) * 0.5 * std::clamp(scaleY, 0.0, 1.0));
+            const double amount = std::clamp(effect.amount, -1.0, 1.0);
+            for (int y = 0; y < height; ++y) {
+                auto *destination = reinterpret_cast<QRgb *>(image.scanLine(y));
+                for (int x = 0; x < width; ++x) {
+                    const double nx = (x - centerX) / radiusX;
+                    const double ny = (y - centerY) / radiusY;
+                    const double radius = std::sqrt(nx * nx + ny * ny);
+                    if (radius >= 1.0 || radius == 0.0 || amount == 0.0) continue;
+                    const double sourceRadius = std::pow(radius, 1.0 + amount);
+                    const double ratio = sourceRadius / radius;
+                    const int sx = std::clamp(qRound(centerX + nx * ratio * radiusX), 0, width - 1);
+                    const int sy = std::clamp(qRound(centerY + ny * ratio * radiusY), 0, height - 1);
+                    destination[x] = reinterpret_cast<const QRgb *>(copy.constScanLine(sy))[sx];
+                }
+            }
+        } else if (effect.type == QStringLiteral("Threshold")) {
+            const double threshold = std::clamp(effect.amount, 0.0, 1.0) * 255.0;
+            for (int y = 0; y < height; ++y) {
+                auto *line = reinterpret_cast<QRgb *>(image.scanLine(y));
+                for (int x = 0; x < width; ++x) {
+                    const QRgb pixel = line[x];
+                    const int r = qRed(pixel) >= threshold ? qRed(pixel) : 0;
+                    const int g = qGreen(pixel) >= threshold ? qGreen(pixel) : 0;
+                    const int b = qBlue(pixel) >= threshold ? qBlue(pixel) : 0;
+                    line[x] = qRgba(r, g, b, qAlpha(pixel));
+                }
+            }
+        } else if (effect.type == QStringLiteral("Gradient Map")) {
+            std::vector<GradientStop> stops = effect.gradient;
+            if (stops.empty()) stops = {{0.0, QColor(0, 0, 0, 0)}, {1.0, QColor(0, 0, 0, 0)}};
+            std::stable_sort(stops.begin(), stops.end(), [](const GradientStop &a, const GradientStop &b) { return a.position < b.position; });
+            for (int y = 0; y < height; ++y) {
+                auto *line = reinterpret_cast<QRgb *>(image.scanLine(y));
+                for (int x = 0; x < width; ++x) {
+                    const QRgb original = line[x];
+                    const double value = (0.2126 * qRed(original) + 0.7152 * qGreen(original) + 0.0722 * qBlue(original)) / 255.0;
+                    auto upper = std::lower_bound(stops.begin(), stops.end(), value,
+                        [](const GradientStop &stop, double position) { return stop.position < position; });
+                    QColor mapped;
+                    if (upper == stops.begin()) mapped = upper->color;
+                    else if (upper == stops.end()) mapped = stops.back().color;
+                    else {
+                        const GradientStop &b = *upper;
+                        const GradientStop &a = *(upper - 1);
+                        const double range = std::max(1e-9, b.position - a.position);
+                        const double t = std::clamp((value - a.position) / range, 0.0, 1.0);
+                        mapped.setRgbF(a.color.redF() * (1 - t) + b.color.redF() * t,
+                            a.color.greenF() * (1 - t) + b.color.greenF() * t,
+                            a.color.blueF() * (1 - t) + b.color.blueF() * t,
+                            a.color.alphaF() * (1 - t) + b.color.alphaF() * t);
+                    }
+                    const double opacity = mapped.alphaF();
+                    line[x] = qRgba(qRound(qRed(original) * (1.0 - opacity) + mapped.red() * opacity),
+                        qRound(qGreen(original) * (1.0 - opacity) + mapped.green() * opacity),
+                        qRound(qBlue(original) * (1.0 - opacity) + mapped.blue() * opacity), qAlpha(original));
+                }
+            }
+        } else if (effect.type == QStringLiteral("Dunaj Flip")) {
+            Qt::Orientations orientation;
+            if (effect.flipHorizontal) orientation |= Qt::Horizontal;
+            if (effect.flipVertical) orientation |= Qt::Vertical;
+            image = image.flipped(orientation);
+        } else if (effect.type == QStringLiteral("Pan/Crop")) {
+            QImage rotated(image.size(), QImage::Format_ARGB32);
+            rotated.fill(Qt::black);
+            {
+                QPainter painter(&rotated);
+                painter.setRenderHint(QPainter::SmoothPixmapTransform);
+                painter.translate(width / 2.0, height / 2.0);
+                painter.rotate(effect.panCropAngle);
+                painter.drawImage(QPointF(-width / 2.0, -height / 2.0), image);
+            }
+            const int left = qRound(std::clamp(effect.cropLeft, 0.0, 0.45) * width);
+            const int right = qRound(std::clamp(effect.cropRight, 0.0, 0.45) * width);
+            const int top = qRound(std::clamp(effect.cropTop, 0.0, 0.45) * height);
+            const int bottom = qRound(std::clamp(effect.cropBottom, 0.0, 0.45) * height);
+            const QRect crop(left, top, std::max(1, width - left - right), std::max(1, height - top - bottom));
+            image = rotated.copy(crop).scaled(width, height, Qt::IgnoreAspectRatio, Qt::SmoothTransformation);
+        }
+    }
+    return image;
+}
+
+AudioBuffer MediaEngine::applyAudioEffects(AudioBuffer source, const std::vector<AudioEffect> &effects)
+{
+    if (source.channels <= 0) return source;
+    const qint64 frames = source.frameCount();
+    for (const AudioEffect &effect : effects) {
+        if (effect.type != QStringLiteral("Bitcrusher")) continue;
+        const int bits = std::clamp(effect.bits, 1, 16);
+        const int downsample = std::clamp(effect.downsample, 1, 64);
+        const double levels = std::pow(2.0, bits - 1) - 1.0;
+        std::vector<float> held(size_t(source.channels), 0.0f);
+        for (qint64 frame = 0; frame < frames; ++frame) {
+            if (frame % downsample == 0) {
+                for (int channel = 0; channel < source.channels; ++channel) {
+                    const size_t index = size_t(frame) * source.channels + channel;
+                    const double sample = std::clamp<double>(source.interleaved[index], -1.0, 1.0);
+                    held[size_t(channel)] = float(std::round(sample * levels) / levels);
+                }
+            }
+            for (int channel = 0; channel < source.channels; ++channel) {
+                source.interleaved[size_t(frame) * source.channels + channel] = held[size_t(channel)];
+            }
+        }
+    }
+    return source;
+}
+
+bool MediaEngine::renderVideo(const QString &outputPath, std::vector<VideoSegment> segments,
+    const std::vector<VideoEffect> &effects, const std::vector<double> &pitchSemitones, double speed,
+    const std::vector<AudioEffect> &audioEffects, QString *error, std::function<void(int)> progress)
+{
+    if (segments.empty()) {
+        if (error) *error = QStringLiteral("Add media to the timeline before exporting.");
+        return false;
+    }
+    std::stable_sort(segments.begin(), segments.end(), [](const VideoSegment &a, const VideoSegment &b) { return a.startSeconds < b.startSeconds; });
+    double videoRate = 1.0;
+    for (const VideoEffect &effect : effects) if (effect.type == QStringLiteral("Slow Down")) videoRate *= effect.amount;
+    videoRate = std::clamp(videoRate, 0.25, 4.0);
+
+    const auto firstVideo = std::find_if(segments.cbegin(), segments.cend(), [](const VideoSegment &segment) { return inspect(segment.path).hasVideo; });
+    if (firstVideo == segments.cend()) {
+        if (error) *error = QStringLiteral("Add at least one video clip to the timeline before exporting.");
+        return false;
+    }
+    AudioBuffer mixedAudio;
+    mixedAudio.sampleRate = 48000;
+    mixedAudio.channels = 2;
+    qint64 audioEnd = 0;
+    struct AudioPiece { AudioBuffer audio; qint64 start = 0; };
+    std::vector<AudioPiece> audioPieces;
+    for (const VideoSegment &segment : segments) {
+        const MediaInfo info = inspect(segment.path);
+        if (!info.hasAudio) continue;
+        QString decodeError;
+        AudioBuffer decoded;
+        decoded.sampleRate = mixedAudio.sampleRate;
+        decoded.channels = 2;
+        const std::vector<double> shifts = pitchSemitones.empty() ? std::vector<double>{0.0} : pitchSemitones;
+        for (double shift : shifts) {
+            AudioBuffer layer = decodeAudioAndStretch(segment.path, shift, speed, &decodeError);
+            if (!decodeError.isEmpty()) {
+                if (error) *error = QStringLiteral("Audio in %1 could not be processed: %2").arg(QFileInfo(segment.path).fileName(), decodeError);
+                return false;
+            }
+            if (decoded.frameCount() < layer.frameCount()) decoded.interleaved.resize(size_t(layer.frameCount()) * 2, 0.0f);
+            for (size_t i = 0; i < layer.interleaved.size(); ++i) decoded.interleaved[i] += layer.interleaved[i] / float(shifts.size());
+        }
+        decoded = applyAudioEffects(std::move(decoded), audioEffects);
+        const qint64 start = qRound64(std::max(0.0, segment.startSeconds) * mixedAudio.sampleRate);
+        audioEnd = std::max(audioEnd, start + decoded.frameCount());
+        audioPieces.push_back({std::move(decoded), start});
+    }
+    if (!audioPieces.empty()) {
+        mixedAudio.interleaved.assign(static_cast<size_t>(audioEnd) * 2, 0.0f);
+        for (const AudioPiece &piece : audioPieces) {
+            for (qint64 i = 0; i < piece.audio.frameCount(); ++i) {
+                const size_t destination = static_cast<size_t>(piece.start + i) * 2;
+                const size_t source = static_cast<size_t>(i) * 2;
+                mixedAudio.interleaved[destination] += piece.audio.interleaved[source];
+                mixedAudio.interleaved[destination + 1] += piece.audio.interleaved[source + 1];
+            }
+        }
+    }
+
+    QByteArray nativeOutput = QFile::encodeName(outputPath);
+    AVFormatContext *output = nullptr;
+    int code = avformat_alloc_output_context2(&output, nullptr, nullptr, nativeOutput.constData());
+    if (code < 0 || !output) {
+        if (error) *error = QStringLiteral("FFmpeg could not identify the output format from the filename: %1").arg(ffmpegError(code));
+        return false;
+    }
+    const AVCodecID requestedCodec = output->oformat->video_codec == AV_CODEC_ID_NONE ? AV_CODEC_ID_MPEG4 : output->oformat->video_codec;
+    const AVCodec *codec = avcodec_find_encoder(requestedCodec);
+    if (!codec) codec = avcodec_find_encoder(AV_CODEC_ID_MPEG4);
+    if (!codec) {
+        if (error) *error = QStringLiteral("No compatible video encoder is available in this FFmpeg build.");
+        avformat_free_context(output);
+        return false;
+    }
+
+    InputFile firstInput;
+    if (!openInput(firstVideo->path, firstInput, error)) { avformat_free_context(output); return false; }
+    int firstVideoIndex = -1;
+    Decoder firstDecoder;
+    if (!openDecoder(firstInput.format, AVMEDIA_TYPE_VIDEO, firstVideoIndex, firstDecoder, error)) { avformat_free_context(output); return false; }
+    AVCodecContext *encoder = avcodec_alloc_context3(codec);
+    AVStream *videoStream = avformat_new_stream(output, nullptr);
+    if (!encoder || !videoStream) {
+        if (error) *error = QStringLiteral("Could not allocate the output video stream.");
+        avcodec_free_context(&encoder);
+        avformat_free_context(output);
+        return false;
+    }
+    encoder->width = std::max(2, firstDecoder.context->width & ~1);
+    encoder->height = std::max(2, firstDecoder.context->height & ~1);
+    encoder->time_base = AVRational{1, 30};
+    encoder->framerate = AVRational{30, 1};
+    encoder->pix_fmt = AV_PIX_FMT_YUV420P;
+    encoder->bit_rate = 6000000;
+    encoder->gop_size = 60;
+    encoder->max_b_frames = 0;
+    if (output->oformat->flags & AVFMT_GLOBALHEADER) encoder->flags |= AV_CODEC_FLAG_GLOBAL_HEADER;
+    if (codec->id == AV_CODEC_ID_H264 && encoder->priv_data) av_opt_set(encoder->priv_data, "preset", "medium", 0);
+    code = avcodec_open2(encoder, codec, nullptr);
+    if (code >= 0) code = avcodec_parameters_from_context(videoStream->codecpar, encoder);
+    videoStream->time_base = encoder->time_base;
+    AVCodecContext *audioEncoder = nullptr;
+    AVStream *audioStream = nullptr;
+    if (code >= 0 && !mixedAudio.interleaved.empty()) {
+        AVCodecID audioCodecId = output->oformat->audio_codec == AV_CODEC_ID_NONE ? AV_CODEC_ID_AAC : output->oformat->audio_codec;
+        const AVCodec *audioCodec = avcodec_find_encoder(audioCodecId);
+        if (!audioCodec && audioCodecId != AV_CODEC_ID_AAC) audioCodec = avcodec_find_encoder(AV_CODEC_ID_AAC);
+        if (!audioCodec) code = AVERROR_ENCODER_NOT_FOUND;
+        else {
+            audioEncoder = avcodec_alloc_context3(audioCodec);
+            audioStream = avformat_new_stream(output, nullptr);
+            if (!audioEncoder || !audioStream) code = AVERROR(ENOMEM);
+            else {
+                audioEncoder->sample_rate = mixedAudio.sampleRate;
+                audioEncoder->sample_fmt = AV_SAMPLE_FMT_FLTP;
+                audioEncoder->bit_rate = 192000;
+                audioEncoder->time_base = AVRational{1, mixedAudio.sampleRate};
+                av_channel_layout_default(&audioEncoder->ch_layout, mixedAudio.channels);
+                if (output->oformat->flags & AVFMT_GLOBALHEADER) audioEncoder->flags |= AV_CODEC_FLAG_GLOBAL_HEADER;
+                code = avcodec_open2(audioEncoder, audioCodec, nullptr);
+                if (code >= 0) code = avcodec_parameters_from_context(audioStream->codecpar, audioEncoder);
+                audioStream->time_base = audioEncoder->time_base;
+            }
+        }
+    }
+    if (code >= 0 && !(output->oformat->flags & AVFMT_NOFILE)) code = avio_open(&output->pb, nativeOutput.constData(), AVIO_FLAG_WRITE);
+    if (code >= 0) code = avformat_write_header(output, nullptr);
+    if (code < 0) {
+        if (error) *error = QStringLiteral("Could not start the export encoders: %1").arg(ffmpegError(code));
+        avcodec_free_context(&encoder);
+        avcodec_free_context(&audioEncoder);
+        if (!(output->oformat->flags & AVFMT_NOFILE) && output->pb) avio_closep(&output->pb);
+        avformat_free_context(output);
+        return false;
+    }
+
+    AVFrame *encodedFrame = av_frame_alloc();
+    if (!encodedFrame) {
+        if (error) *error = QStringLiteral("Could not allocate an output frame.");
+        avcodec_free_context(&encoder);
+        if (!(output->oformat->flags & AVFMT_NOFILE) && output->pb) avio_closep(&output->pb);
+        avformat_free_context(output);
+        return false;
+    }
+    encodedFrame->format = encoder->pix_fmt;
+    encodedFrame->width = encoder->width;
+    encodedFrame->height = encoder->height;
+    code = av_frame_get_buffer(encodedFrame, 32);
+    SwsContext *toYuv = nullptr;
+    qint64 outputPts = 0;
+    qint64 estimatedFrames = 0;
+    for (const VideoSegment &segment : segments) {
+        const MediaInfo info = inspect(segment.path);
+        if (info.hasVideo) estimatedFrames = std::max(estimatedFrames,
+            qRound64(std::max(0.0, segment.startSeconds) * 30.0) + qRound64(info.durationUs * 30.0 / 1000000.0 / videoRate));
+    }
+    estimatedFrames = std::max<qint64>(estimatedFrames, 1);
+    bool ok = code >= 0;
+    auto writePackets = [&]() -> bool {
+        Packet packet;
+        if (!packet.value) return false;
+        int result = 0;
+        while ((result = avcodec_receive_packet(encoder, packet.value)) == 0) {
+            av_packet_rescale_ts(packet.value, encoder->time_base, videoStream->time_base);
+            packet.value->stream_index = videoStream->index;
+            result = av_interleaved_write_frame(output, packet.value);
+            av_packet_unref(packet.value);
+            if (result < 0) { code = result; return false; }
+        }
+        return result == AVERROR(EAGAIN) || result == AVERROR_EOF;
+    };
+    auto encodeImage = [&](const QImage &raw) -> bool {
+        QImage image = applyVideoEffects(raw, effects).scaled(encoder->width, encoder->height, Qt::IgnoreAspectRatio, Qt::SmoothTransformation)
+            .convertToFormat(QImage::Format_RGBA8888);
+        code = av_frame_make_writable(encodedFrame);
+        if (code < 0) return false;
+        toYuv = sws_getCachedContext(toYuv, image.width(), image.height(), AV_PIX_FMT_RGBA,
+            encoder->width, encoder->height, encoder->pix_fmt, SWS_BICUBIC, nullptr, nullptr, nullptr);
+        if (!toYuv) { code = AVERROR(ENOMEM); return false; }
+        const uint8_t *sourceData[4] = {image.constBits(), nullptr, nullptr, nullptr};
+        const int sourceStride[4] = {static_cast<int>(image.bytesPerLine()), 0, 0, 0};
+        sws_scale(toYuv, sourceData, sourceStride, 0, image.height(), encodedFrame->data, encodedFrame->linesize);
+        encodedFrame->pts = outputPts++;
+        code = avcodec_send_frame(encoder, encodedFrame);
+        if (progress && outputPts % 15 == 0) progress(int(std::clamp<qint64>(outputPts * 90 / estimatedFrames, 0, 90)));
+        return code >= 0 && writePackets();
+    };
+
+    for (const VideoSegment &segment : segments) {
+        if (!ok) break;
+        if (!inspect(segment.path).hasVideo) continue;
+        qint64 requestedStart = qRound64(std::max(0.0, segment.startSeconds) * 30.0);
+        if (requestedStart < outputPts) requestedStart = outputPts;
+        QImage gapFrame(encoder->width, encoder->height, QImage::Format_RGBA8888);
+        gapFrame.fill(Qt::black);
+        while (ok && outputPts < requestedStart) ok = encodeImage(gapFrame);
+        if (!ok) break;
+        InputFile input;
+        if (!openInput(segment.path, input, error)) { ok = false; break; }
+        int videoIndex = -1;
+        Decoder decoder;
+        if (!openDecoder(input.format, AVMEDIA_TYPE_VIDEO, videoIndex, decoder, error)) { ok = false; break; }
+        Frame decoded;
+        Packet packet;
+        if (!decoded.value || !packet.value) { ok = false; code = AVERROR(ENOMEM); break; }
+        SwsContext *toRgba = nullptr;
+        qint64 sourceFrameIndex = 0;
+        const qint64 segmentOutputStart = outputPts;
+        auto encodeAtPlaybackRate = [&](const QImage &image) {
+            const qint64 thisSourceFrame = sourceFrameIndex++;
+            bool encoded = false;
+            while (ok && std::floor(double(outputPts - segmentOutputStart) * videoRate) <= thisSourceFrame) {
+                encoded = true;
+                if (!encodeImage(image)) { ok = false; return false; }
+            }
+            Q_UNUSED(encoded);
+            return ok;
+        };
+        int readResult = 0;
+        while (ok && (readResult = av_read_frame(input.format, packet.value)) >= 0) {
+            if (packet.value->stream_index == videoIndex) {
+                code = avcodec_send_packet(decoder.context, packet.value);
+                av_packet_unref(packet.value);
+                if (code < 0 && code != AVERROR(EAGAIN)) { ok = false; break; }
+                while ((code = avcodec_receive_frame(decoder.context, decoded.value)) == 0) {
+                    QImage image(decoded.value->width, decoded.value->height, QImage::Format_RGBA8888);
+                    toRgba = sws_getCachedContext(toRgba, decoded.value->width, decoded.value->height,
+                        static_cast<AVPixelFormat>(decoded.value->format), image.width(), image.height(), AV_PIX_FMT_RGBA,
+                        SWS_BILINEAR, nullptr, nullptr, nullptr);
+                    if (!toRgba) { code = AVERROR(ENOMEM); ok = false; break; }
+                    uint8_t *destination[4] = {image.bits(), nullptr, nullptr, nullptr};
+                    int destinationStride[4] = {static_cast<int>(image.bytesPerLine()), 0, 0, 0};
+                    sws_scale(toRgba, decoded.value->data, decoded.value->linesize, 0, decoded.value->height, destination, destinationStride);
+                    av_frame_unref(decoded.value);
+                    if (!encodeAtPlaybackRate(image)) { ok = false; break; }
+                }
+                if (code != AVERROR(EAGAIN) && code != AVERROR_EOF && code < 0 && ok) ok = false;
+            } else av_packet_unref(packet.value);
+        }
+        if (ok) {
+            avcodec_send_packet(decoder.context, nullptr);
+            while ((code = avcodec_receive_frame(decoder.context, decoded.value)) == 0) {
+                QImage image(decoded.value->width, decoded.value->height, QImage::Format_RGBA8888);
+                toRgba = sws_getCachedContext(toRgba, decoded.value->width, decoded.value->height,
+                    static_cast<AVPixelFormat>(decoded.value->format), image.width(), image.height(), AV_PIX_FMT_RGBA,
+                    SWS_BILINEAR, nullptr, nullptr, nullptr);
+                if (!toRgba) { code = AVERROR(ENOMEM); ok = false; break; }
+                uint8_t *destination[4] = {image.bits(), nullptr, nullptr, nullptr};
+                int destinationStride[4] = {static_cast<int>(image.bytesPerLine()), 0, 0, 0};
+                sws_scale(toRgba, decoded.value->data, decoded.value->linesize, 0, decoded.value->height, destination, destinationStride);
+                av_frame_unref(decoded.value);
+                if (!encodeAtPlaybackRate(image)) { ok = false; break; }
+            }
+        }
+        sws_freeContext(toRgba);
+        if (!ok && error && error->isEmpty()) *error = QStringLiteral("Failed while decoding or encoding a video clip: %1").arg(ffmpegError(code));
+    }
+    if (ok && !mixedAudio.interleaved.empty()) {
+        const qint64 expectedVideoFrames = qRound64(audioEnd * 30.0 / mixedAudio.sampleRate);
+        QImage gapFrame(encoder->width, encoder->height, QImage::Format_RGBA8888);
+        gapFrame.fill(Qt::black);
+        while (ok && outputPts < expectedVideoFrames) ok = encodeImage(gapFrame);
+        if (ok && audioEncoder && audioStream) {
+            const int frameSamples = audioEncoder->frame_size > 0 ? audioEncoder->frame_size : 1024;
+            qint64 cursor = 0;
+            while (ok && cursor < mixedAudio.frameCount()) {
+                AVFrame *audioFrame = av_frame_alloc();
+                if (!audioFrame) { code = AVERROR(ENOMEM); ok = false; break; }
+                audioFrame->format = audioEncoder->sample_fmt;
+                audioFrame->sample_rate = audioEncoder->sample_rate;
+                audioFrame->nb_samples = frameSamples;
+                av_channel_layout_copy(&audioFrame->ch_layout, &audioEncoder->ch_layout);
+                code = av_frame_get_buffer(audioFrame, 0);
+                if (code >= 0) code = av_frame_make_writable(audioFrame);
+                if (code >= 0) {
+                    float *left = reinterpret_cast<float *>(audioFrame->extended_data[0]);
+                    float *right = reinterpret_cast<float *>(audioFrame->extended_data[1]);
+                    for (int i = 0; i < frameSamples; ++i) {
+                        const qint64 index = cursor + i;
+                        if (index < mixedAudio.frameCount()) {
+                            left[i] = std::clamp(mixedAudio.interleaved[size_t(index) * 2], -1.0f, 1.0f);
+                            right[i] = std::clamp(mixedAudio.interleaved[size_t(index) * 2 + 1], -1.0f, 1.0f);
+                        } else left[i] = right[i] = 0.0f;
+                    }
+                    audioFrame->pts = cursor;
+                    code = avcodec_send_frame(audioEncoder, audioFrame);
+                }
+                av_frame_free(&audioFrame);
+                if (code < 0) { ok = false; break; }
+                Packet packet;
+                if (!packet.value) { code = AVERROR(ENOMEM); ok = false; break; }
+                int result = 0;
+                while ((result = avcodec_receive_packet(audioEncoder, packet.value)) == 0) {
+                    av_packet_rescale_ts(packet.value, audioEncoder->time_base, audioStream->time_base);
+                    packet.value->stream_index = audioStream->index;
+                    result = av_interleaved_write_frame(output, packet.value);
+                    av_packet_unref(packet.value);
+                    if (result < 0) { code = result; ok = false; break; }
+                }
+                if (result != AVERROR(EAGAIN) && result != AVERROR_EOF && result < 0) { code = result; ok = false; }
+                cursor += frameSamples;
+                if (progress && mixedAudio.frameCount() > 0) progress(90 + int(std::min<qint64>(9, cursor * 9 / mixedAudio.frameCount())));
+            }
+            if (ok) {
+                code = avcodec_send_frame(audioEncoder, nullptr);
+                if (code >= 0) {
+                    Packet packet;
+                    int result = 0;
+                    while (packet.value && (result = avcodec_receive_packet(audioEncoder, packet.value)) == 0) {
+                        av_packet_rescale_ts(packet.value, audioEncoder->time_base, audioStream->time_base);
+                        packet.value->stream_index = audioStream->index;
+                        result = av_interleaved_write_frame(output, packet.value);
+                        av_packet_unref(packet.value);
+                        if (result < 0) { code = result; ok = false; break; }
+                    }
+                } else ok = false;
+            }
+        }
+    }
+    if (ok) {
+        code = avcodec_send_frame(encoder, nullptr);
+        if (code >= 0) ok = writePackets();
+        else ok = false;
+    }
+    if (ok) ok = av_write_trailer(output) >= 0;
+    if (ok && progress) progress(100);
+    if (!ok && error && error->isEmpty()) *error = QStringLiteral("FFmpeg could not finish the export: %1").arg(ffmpegError(code));
+    sws_freeContext(toYuv);
+    av_frame_free(&encodedFrame);
+    avcodec_free_context(&encoder);
+    avcodec_free_context(&audioEncoder);
+    if (!(output->oformat->flags & AVFMT_NOFILE) && output->pb) avio_closep(&output->pb);
+    avformat_free_context(output);
+    return ok;
+}
+
+AudioBuffer MediaEngine::decodeAudioAndStretch(const QString &path, double pitchSemitones, double speed, QString *error)
+{
+    AudioBuffer result;
+    InputFile input;
+    if (!openInput(path, input, error)) return {};
+    int audioIndex = -1;
+    Decoder decoder;
+    if (!openDecoder(input.format, AVMEDIA_TYPE_AUDIO, audioIndex, decoder, error)) return {};
+
+    constexpr int outputRate = 48000;
+    constexpr int outputChannels = 2;
+    AVChannelLayout outputLayout{};
+    av_channel_layout_default(&outputLayout, outputChannels);
+    AVChannelLayout inputLayout{};
+    if (decoder.context->ch_layout.nb_channels > 0) av_channel_layout_copy(&inputLayout, &decoder.context->ch_layout);
+    else av_channel_layout_default(&inputLayout, 2);
+    SwrContext *resampler = nullptr;
+    int code = swr_alloc_set_opts2(&resampler, &outputLayout, AV_SAMPLE_FMT_FLTP, outputRate,
+        &inputLayout, decoder.context->sample_fmt, decoder.context->sample_rate, 0, nullptr);
+    av_channel_layout_uninit(&inputLayout);
+    av_channel_layout_uninit(&outputLayout);
+    if (code < 0 || !resampler || (code = swr_init(resampler)) < 0) {
+        swr_free(&resampler);
+        if (error) *error = QStringLiteral("Could not prepare audio conversion: %1").arg(ffmpegError(code));
+        return {};
+    }
+
+    std::vector<float> left;
+    std::vector<float> right;
+    Frame frame;
+    Packet packet;
+    if (!frame.value || !packet.value) {
+        swr_free(&resampler);
+        if (error) *error = QStringLiteral("Could not allocate FFmpeg audio buffers.");
+        return {};
+    }
+    auto appendFrame = [&]() -> bool {
+        const int capacity = static_cast<int>(av_rescale_rnd(swr_get_delay(resampler, decoder.context->sample_rate) + frame.value->nb_samples,
+            outputRate, decoder.context->sample_rate, AV_ROUND_UP));
+        uint8_t **converted = nullptr;
+        int lineSize = 0;
+        int allocation = av_samples_alloc_array_and_samples(&converted, &lineSize, outputChannels, capacity, AV_SAMPLE_FMT_FLTP, 0);
+        if (allocation < 0) {
+            if (error) *error = QStringLiteral("Could not allocate converted audio: %1").arg(ffmpegError(allocation));
+            return false;
+        }
+        const int samples = swr_convert(resampler, converted, capacity,
+            const_cast<const uint8_t **>(frame.value->extended_data), frame.value->nb_samples);
+        if (samples < 0) {
+            if (error) *error = QStringLiteral("Audio conversion failed: %1").arg(ffmpegError(samples));
+            av_freep(&converted[0]);
+            av_freep(&converted);
+            return false;
+        }
+        auto *channel0 = reinterpret_cast<float *>(converted[0]);
+        auto *channel1 = reinterpret_cast<float *>(converted[1]);
+        left.insert(left.end(), channel0, channel0 + samples);
+        right.insert(right.end(), channel1, channel1 + samples);
+        av_freep(&converted[0]);
+        av_freep(&converted);
+        return true;
+    };
+
+    bool decodeOk = true;
+    while (av_read_frame(input.format, packet.value) >= 0) {
+        if (packet.value->stream_index == audioIndex) {
+            code = avcodec_send_packet(decoder.context, packet.value);
+            av_packet_unref(packet.value);
+            if (code < 0 && code != AVERROR(EAGAIN)) {
+                if (error) *error = QStringLiteral("Audio decoding failed: %1").arg(ffmpegError(code));
+                decodeOk = false;
+                break;
+            }
+            while ((code = avcodec_receive_frame(decoder.context, frame.value)) == 0) {
+                decodeOk = appendFrame();
+                av_frame_unref(frame.value);
+                if (!decodeOk) break;
+            }
+            if (!decodeOk) break;
+        } else {
+            av_packet_unref(packet.value);
+        }
+    }
+    if (decodeOk) {
+        avcodec_send_packet(decoder.context, nullptr);
+        while (avcodec_receive_frame(decoder.context, frame.value) == 0) {
+            decodeOk = appendFrame();
+            av_frame_unref(frame.value);
+            if (!decodeOk) break;
+        }
+    }
+    swr_free(&resampler);
+    if (!decodeOk) {
+        if (error && error->isEmpty()) *error = QStringLiteral("Could not decode the audio stream.");
+        return {};
+    }
+    if (left.empty()) {
+        if (error) *error = QStringLiteral("The audio stream is empty.");
+        return {};
+    }
+
+    speed = std::clamp(speed, 0.25, 4.0);
+    const int inputFrames = static_cast<int>(left.size());
+    const int outputFrames = std::max(1, static_cast<int>(std::llround(inputFrames / speed)));
+    std::vector<float> stretchedLeft(static_cast<size_t>(outputFrames));
+    std::vector<float> stretchedRight(static_cast<size_t>(outputFrames));
+    float *inputChannels[outputChannels] = {left.data(), right.data()};
+    float *outputChannelsData[outputChannels] = {stretchedLeft.data(), stretchedRight.data()};
+    signalsmith::stretch::SignalsmithStretch<float> stretch;
+    stretch.presetDefault(outputChannels, outputRate);
+    stretch.setTransposeSemitones(static_cast<float>(pitchSemitones));
+    stretch.process(inputChannels, inputFrames, outputChannelsData, outputFrames);
+
+    result.sampleRate = outputRate;
+    result.channels = outputChannels;
+    result.interleaved.resize(static_cast<size_t>(outputFrames) * outputChannels);
+    for (int i = 0; i < outputFrames; ++i) {
+        result.interleaved[size_t(i) * 2] = stretchedLeft[size_t(i)];
+        result.interleaved[size_t(i) * 2 + 1] = stretchedRight[size_t(i)];
+    }
+    return result;
+}
+
+} // namespace simpli
