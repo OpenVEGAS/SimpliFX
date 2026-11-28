@@ -135,23 +135,15 @@ jobs:
       - name: Install Fedora build dependencies
         run: |
           dnf install -y cmake gcc-c++ ninja-build pkgconf-pkg-config rpm-build git nodejs \
-            python3 python3-pip tar gzip zstd \
             ffmpeg-free-devel mesa-libGL-devel libxkbcommon-x11 pulseaudio-libs-devel \
             libxcb-devel xcb-util-cursor xcb-util-wm xcb-util-image \
-            xcb-util-keysyms xcb-util-renderutil
+            xcb-util-keysyms xcb-util-renderutil \
+            qt6-qtbase-devel qt6-qtmultimedia-devel
 
       - name: Check out source and submodules
         uses: actions/checkout@v4
         with:
           submodules: recursive
-
-      - name: Install Qt 6.11.2
-        uses: jurplel/install-qt-action@v4
-        with:
-          version: 6.11.2
-          modules: qtmultimedia
-          cache: true
-          install-deps: false
 
       - name: Configure, build, and package RPM
         run: |
