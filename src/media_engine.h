@@ -13,6 +13,7 @@ struct MediaInfo {
     QString path;
     QString format;
     qint64 durationUs = 0;
+    qint64 videoDurationUs = 0;
     int width = 0;
     int height = 0;
     int audioChannels = 0;
@@ -24,6 +25,7 @@ struct MediaInfo {
 struct AudioBuffer {
     int sampleRate = 48000;
     int channels = 2;
+    qint64 startSample = 0;
     std::vector<float> interleaved;
 
     qint64 frameCount() const { return channels > 0 ? qint64(interleaved.size() / size_t(channels)) : 0; }
@@ -80,12 +82,14 @@ public:
     static MediaInfo inspect(const QString &path);
     static QImage decodeFirstVideoFrame(const QString &path);
     static QImage decodeVideoFrame(const QString &path, qint64 timestampUs);
-    static AudioBuffer decodeAudioAndStretch(const QString &path, double pitchSemitones, double speed, QString *error = nullptr);
+    static AudioBuffer decodeAudioAndStretch(const QString &path, double pitchSemitones, double speed,
+        QString *error = nullptr, std::function<void(int)> progress = {});
     static QImage applyVideoEffects(const QImage &source, const std::vector<VideoEffect> &effects);
     static AudioBuffer applyAudioEffects(AudioBuffer source, const std::vector<AudioEffect> &effects);
     static bool renderVideo(const QString &outputPath, std::vector<VideoSegment> segments,
         const std::vector<VideoEffect> &effects, const std::vector<double> &pitchSemitones, double speed,
-        const std::vector<AudioEffect> &audioEffects, QString *error = nullptr, std::function<void(int)> progress = {});
+        const std::vector<AudioEffect> &audioEffects, QString *error = nullptr, std::function<void(int)> progress = {},
+        double exactDurationSeconds = -1.0);
 };
 
 } // namespace simpli

@@ -124,6 +124,24 @@ struct ExportResult {
     bool success = false;
 };
 
+bool skipDuplicatedSchema10CropFields(QDataStream &stream, const VideoFilter &filter)
+{
+    if (!stream.device() || stream.device()->isSequential()) return false;
+    const qint64 position = stream.device()->pos();
+    double angle = 0.0, left = 0.0, right = 0.0, top = 0.0, bottom = 0.0;
+    bool flipHorizontal = false, flipVertical = false;
+    stream >> angle >> left >> right >> top >> bottom >> flipHorizontal >> flipVertical;
+    const bool duplicate = stream.status() == QDataStream::Ok
+        && angle == filter.panCropAngle && left == filter.cropLeft && right == filter.cropRight
+        && top == filter.cropTop && bottom == filter.cropBottom
+        && flipHorizontal == filter.flipHorizontal && flipVertical == filter.flipVertical;
+    if (!duplicate) {
+        stream.resetStatus();
+        stream.device()->seek(position);
+    }
+    return duplicate;
+}
+
 struct CompilationRenderStep {
     std::vector<VideoEffect> videoEffects;
     std::vector<double> pitches;
@@ -583,7 +601,7 @@ private:
         quint16 schema = 0;
         QString type, name;
         stream >> magic >> schema >> type >> name;
-        if (stream.status() != QDataStream::Ok || magic != 0x53465850 || schema < 1 || schema > 10) return false;
+        if (stream.status() != QDataStream::Ok || magic != 0x53465850 || schema < 1 || schema > 11) return false;
         if (schema >= 2) stream >> clipCount;
         if (clipCount > 10000) return false;
         for (quint32 i = 0; i < clipCount && stream.status() == QDataStream::Ok; ++i) {
@@ -618,6 +636,7 @@ private:
                 }
                 if (schema >= 10) stream >> filter->panCropAngle >> filter->cropLeft >> filter->cropRight
                     >> filter->cropTop >> filter->cropBottom >> filter->flipHorizontal >> filter->flipVertical;
+                if (schema == 10) skipDuplicatedSchema10CropFields(stream, *filter);
                 video->push_back(filter);
             }
         }
@@ -664,19 +683,26 @@ private:
         auto *layout = new QVBoxLayout(&dialog);
         layout->addWidget(label(QStringLiteral("Set up your IHTX export")));
         layout->addWidget(label(QStringLiteral("Choose the source clip, effect and export sequence."), QStringLiteral("muted")));
+        QString sourcePath, effectPath;
         auto *form = new QFormLayout;
         auto *length = new QDoubleSpinBox;
         length->setRange(0.01, 3600.0);
-        length->setDecimals(2);
+        length->setDecimals(6);
         length->setValue(settings->value(QStringLiteral("ihtx/exportLength"), 0.46).toDouble());
         length->setSuffix(QStringLiteral(" sec"));
         auto *count = new QSpinBox;
         count->setRange(1, 10000);
         count->setValue(settings->value(QStringLiteral("ihtx/exportCount"), 10).toInt());
-        form->addRow(QStringLiteral("Export length"), length);
+        auto *lengthRow = new QWidget(&dialog);
+        auto *lengthLayout = new QHBoxLayout(lengthRow);
+        lengthLayout->setContentsMargins(0, 0, 0, 0);
+        lengthLayout->addWidget(length, 1);
+        auto *useVideoLength = makeButton(QStringLiteral("Use video length"));
+        useVideoLength->setMaximumWidth(140);
+        lengthLayout->addWidget(useVideoLength);
+        form->addRow(QStringLiteral("Export length"), lengthRow);
         form->addRow(QStringLiteral("Export count"), count);
         layout->addLayout(form);
-        QString sourcePath, effectPath;
         auto *sourceLabel = label(QStringLiteral("No source selected"), QStringLiteral("muted"));
         auto *effectLabel = label(QStringLiteral("No effect selected"), QStringLiteral("muted"));
         auto *sourceButton = makeButton(QStringLiteral("Upload source…"));
@@ -685,6 +711,23 @@ private:
         layout->addWidget(sourceLabel);
         layout->addWidget(effectButton);
         layout->addWidget(effectLabel);
+        connect(useVideoLength, &QPushButton::clicked, &dialog, [&] {
+            if (sourcePath.isEmpty()) {
+                const QString path = QFileDialog::getOpenFileName(&dialog, QStringLiteral("Choose video source"), QString(),
+                    QStringLiteral("Video files (*);;All files (*)"), nullptr, QFileDialog::DontUseNativeDialog);
+                if (path.isEmpty()) return;
+                sourcePath = path;
+                sourceLabel->setText(path);
+            }
+            const MediaInfo info = MediaEngine::inspect(sourcePath);
+            const qint64 durationUs = info.videoDurationUs > 0 ? info.videoDurationUs : info.durationUs;
+            if (durationUs <= 0) {
+                QMessageBox::warning(&dialog, QStringLiteral("Video duration unavailable"),
+                    QStringLiteral("Could not read a video duration from the selected source."));
+                return;
+            }
+            length->setValue(durationUs / 1000000.0);
+        });
         connect(sourceButton, &QPushButton::clicked, &dialog, [&] {
             const QString path = QFileDialog::getOpenFileName(&dialog, QStringLiteral("Choose IHTX source"), QString(),
                 QStringLiteral("Media files (*);;All files (*)"), nullptr, QFileDialog::DontUseNativeDialog);
@@ -1537,6 +1580,7 @@ private:
         const double speed = speedControl->value() / 100.0;
         const QString renderType = projectType;
         const QString sourcePath = importedClips.front().path;
+        const double ihtxExportLength = qBound(0.01, settings->value(QStringLiteral("ihtx/exportLength"), 0.46).toDouble(), 3600.0);
         int ihtxPassCount = 1;
         if (renderType == QStringLiteral("IHTX")) ihtxPassCount = qBound(1, settings->value(QStringLiteral("ihtx/exportCount"), 10).toInt(), 10000);
         std::vector<CompilationRenderStep> compilationSteps;
@@ -1620,7 +1664,7 @@ private:
             statusBar()->showMessage(QStringLiteral("Export complete · %1").arg(QFileInfo(result.path).fileName()));
         });
         watcher->setFuture(QtConcurrent::run([output, sourcePath, renderType, segments = std::move(segments),
-            videoEffects = std::move(videoEffects), pitches, audioFx, speed, ihtxPassCount,
+            videoEffects = std::move(videoEffects), pitches, audioFx, speed, ihtxPassCount, ihtxExportLength,
             compilationSteps = std::move(compilationSteps), progressBar]() mutable {
             ExportResult result;
             result.path = output;
@@ -1647,7 +1691,8 @@ private:
                     sequenceStartUs += std::max<qint64>(1, rendered.durationUs);
                 }
                 const auto concatProgress = [&updateProgress](int value) { updateProgress(85 + value * 15 / 100); };
-                result.success = MediaEngine::renderVideo(output, std::move(concatenated), {}, {0.0}, 1.0, {}, &result.error, concatProgress);
+                result.success = MediaEngine::renderVideo(output, std::move(concatenated), {}, {0.0}, 1.0, {},
+                    &result.error, concatProgress, sequenceStartUs / 1000000.0);
             } else if (renderType == QStringLiteral("IHTX")) {
                 QTemporaryDir temporary;
                 if (!temporary.isValid()) { result.error = QStringLiteral("Could not create temporary files for the IHTX render."); return result; }
@@ -1660,14 +1705,14 @@ private:
                         updateProgress(pass * 80 / ihtxPassCount + value * 80 / (100 * ihtxPassCount));
                     };
                     if (!MediaEngine::renderVideo(target, {{currentSource, 0.0}}, videoEffects,
-                        pitches, speed, audioFx, &result.error, passProgress)) return result;
-                    const MediaInfo rendered = MediaEngine::inspect(target);
+                        pitches, speed, audioFx, &result.error, passProgress, ihtxExportLength)) return result;
                     completedExports.push_back({target, sequenceStartUs / 1000000.0});
-                    sequenceStartUs += std::max<qint64>(1, rendered.durationUs);
+                    sequenceStartUs += qRound64(ihtxExportLength * 1000000.0);
                     currentSource = target;
                 }
                 const auto concatProgress = [&updateProgress](int value) { updateProgress(80 + value * 20 / 100); };
-                result.success = MediaEngine::renderVideo(output, std::move(completedExports), {}, {0.0}, 1.0, {}, &result.error, concatProgress);
+                result.success = MediaEngine::renderVideo(output, std::move(completedExports), {}, {0.0}, 1.0, {},
+                    &result.error, concatProgress, ihtxExportLength * ihtxPassCount);
             } else {
                 result.success = MediaEngine::renderVideo(output, std::move(segments), videoEffects,
                     pitches, speed, audioFx, &result.error, updateProgress);
@@ -1678,7 +1723,7 @@ private:
 
     void addFilter()
     {
-        const QStringList choices = {QStringLiteral("HSL Adjust"), QStringLiteral("Invert"), QStringLiteral("Swirl"),
+        const QStringList choices = {QStringLiteral("HSL Adjust"), QStringLiteral("Color Corrector (Secondary)"), QStringLiteral("Invert"), QStringLiteral("Swirl"),
             QStringLiteral("Wave"), QStringLiteral("Mirror"), QStringLiteral("Pinch/Punch"),
             QStringLiteral("Threshold"), QStringLiteral("Gradient Map"), QStringLiteral("Pan/Crop"),
             QStringLiteral("Dunaj Flip"), QStringLiteral("Slow Down")};
@@ -1714,6 +1759,9 @@ private:
             addSlider(layout, QStringLiteral("Hue shift"), 0, 100, qRound(model->hue * 100), QStringLiteral("0.00"), [this, model](double v) { model->hue = v; refreshVideoFrame(); dirty = true; });
             addSlider(layout, QStringLiteral("Saturation"), 0, 200, qRound(model->saturation * 100), QStringLiteral("1.00"), [this, model](double v) { model->saturation = v; refreshVideoFrame(); dirty = true; });
             addSlider(layout, QStringLiteral("Luminance"), 0, 200, qRound(model->luminance * 100), QStringLiteral("1.00"), [this, model](double v) { model->luminance = v; refreshVideoFrame(); dirty = true; });
+        } else if (selected == QStringLiteral("Color Corrector (Secondary)")) {
+            addScaledSlider(layout, QStringLiteral("Hue"), 0, 360000, qRound(model->hue * 1000), 1000, 3,
+                QStringLiteral("0.000"), [this, model](double v) { model->hue = v; refreshVideoFrame(); dirty = true; });
         } else if (selected == QStringLiteral("Invert")) {
             addSlider(layout, QStringLiteral("Blend amount"), 0, 100, qRound(model->blend * 100), QStringLiteral("1.00"), [this, model](double v) { model->blend = v; refreshVideoFrame(); dirty = true; });
         } else if (selected == QStringLiteral("Swirl")) {
@@ -2072,7 +2120,7 @@ private:
         }
         QDataStream stream(&file);
         stream.setVersion(QDataStream::Qt_6_0);
-        stream << quint32(0x53465850) << quint16(10) << projectType << projectName;
+        stream << quint32(0x53465850) << quint16(11) << projectType << projectName;
         stream << quint32(importedClips.size());
         for (const ImportedClip &clip : importedClips) stream << clip.path << clip.start;
         stream << quint32(compilationEffectPaths.size());
@@ -2086,8 +2134,6 @@ private:
                 << filter->horizontalPhase << filter->angle << filter->background;
             stream << quint32(filter->gradient.size());
             for (const GradientStop &stop : filter->gradient) stream << stop.position << stop.color;
-            stream << filter->panCropAngle << filter->cropLeft << filter->cropRight << filter->cropTop << filter->cropBottom
-                << filter->flipHorizontal << filter->flipVertical;
             stream << filter->panCropAngle << filter->cropLeft << filter->cropRight << filter->cropTop << filter->cropBottom
                 << filter->flipHorizontal << filter->flipVertical;
         }
@@ -2137,7 +2183,7 @@ private:
         quint16 schema = 0;
         QString type, name;
         stream >> magic >> schema >> type >> name;
-        if (stream.status() != QDataStream::Ok || magic != 0x53465850 || schema < 1 || schema > 10) {
+        if (stream.status() != QDataStream::Ok || magic != 0x53465850 || schema < 1 || schema > 11) {
             QMessageBox::warning(this, QStringLiteral("Unsupported project"), QStringLiteral("This is not a SimpliFX project format supported by this version."));
             return;
         }
@@ -2184,7 +2230,9 @@ private:
                 }
                 if (schema >= 10) stream >> filter->panCropAngle >> filter->cropLeft >> filter->cropRight
                     >> filter->cropTop >> filter->cropBottom >> filter->flipHorizontal >> filter->flipVertical;
-                if (filter->type == QStringLiteral("HSL Adjust") || filter->type == QStringLiteral("Invert")
+                if (schema == 10) skipDuplicatedSchema10CropFields(stream, *filter);
+                if (filter->type == QStringLiteral("HSL Adjust") || filter->type == QStringLiteral("Color Corrector (Secondary)")
+                    || filter->type == QStringLiteral("Invert")
                     || filter->type == QStringLiteral("Swirl") || filter->type == QStringLiteral("Wave")
                     || filter->type == QStringLiteral("Mirror") || filter->type == QStringLiteral("Pinch/Punch")
                     || filter->type == QStringLiteral("Threshold") || filter->type == QStringLiteral("Gradient Map")
