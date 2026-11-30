@@ -7,7 +7,7 @@ set(CMAKE_AUTOMOC ON)
 set(CMAKE_AUTOUIC ON)
 set(CMAKE_AUTORCC ON)
 
-find_package(Qt6 6.11.2 REQUIRED COMPONENTS Widgets Multimedia Concurrent)
+find_package(Qt6 6.11.2 REQUIRED COMPONENTS Widgets Multimedia Concurrent OpenGL)
 find_package(PkgConfig REQUIRED)
 pkg_check_modules(FFMPEG REQUIRED IMPORTED_TARGET
     libavformat
@@ -23,6 +23,8 @@ add_executable(SimpliFX
     src/main.cpp
     src/media_engine.cpp
     src/media_engine.h
+    src/gpu_effects.cpp
+    src/gpu_effects.h
     resources.qrc
 )
 
@@ -35,7 +37,7 @@ if(APPLE)
     )
 endif()
 
-target_link_libraries(SimpliFX PRIVATE Qt6::Widgets Qt6::Multimedia Qt6::Concurrent PkgConfig::FFMPEG signalsmith-stretch)
+target_link_libraries(SimpliFX PRIVATE Qt6::Widgets Qt6::Multimedia Qt6::Concurrent Qt6::OpenGL PkgConfig::FFMPEG signalsmith-stretch)
 target_compile_definitions(SimpliFX PRIVATE QT_NO_CAST_FROM_ASCII QT_NO_CAST_TO_ASCII)
 
 include(GNUInstallDirs)

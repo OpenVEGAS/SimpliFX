@@ -1,7 +1,9 @@
 #include "media_engine.h"
+#include "gpu_effects.h"
 
 #include <signalsmith-stretch/signalsmith-stretch.h>
 
+#include <QDebug>
 #include <QFile>
 #include <QFileInfo>
 #include <QPainter>
@@ -71,7 +73,8 @@ bool openInput(const QString &path, InputFile &input, QString *error)
     return true;
 }
 
-bool openDecoder(AVFormatContext *format, AVMediaType type, int &streamIndex, Decoder &decoder, QString *error)
+bool openDecoder(AVFormatContext *format, AVMediaType type, int &streamIndex, Decoder &decoder, QString *error,
+    bool multithreaded = false)
 {
     streamIndex = av_find_best_stream(format, type, -1, -1, nullptr, 0);
     if (streamIndex < 0) {
@@ -90,6 +93,11 @@ bool openDecoder(AVFormatContext *format, AVMediaType type, int &streamIndex, De
         return false;
     }
     int result = avcodec_parameters_to_context(decoder.context, stream->codecpar);
+    if (multithreaded) {
+        // Export decodes whole clips, so let FFmpeg use every core. (Single-frame previews stay single-threaded.)
+        decoder.context->thread_count = 0;
+        decoder.context->thread_type = FF_THREAD_FRAME | FF_THREAD_SLICE;
+    }
     if (result >= 0) result = avcodec_open2(decoder.context, codec, nullptr);
     if (result < 0) {
         if (error) *error = QStringLiteral("Could not start the FFmpeg decoder: %1").arg(ffmpegError(result));
@@ -658,18 +666,45 @@ bool MediaEngine::renderVideo(const QString &outputPath, std::vector<VideoSegmen
         return result == AVERROR(EAGAIN) || result == AVERROR_EOF;
     };
     QImage lastVideoFrame;
+    // Effects run on the GPU when possible (see gpu_effects.h). Any failure drops back to the CPU path
+    // for the rest of the export, so a driver problem can never break an export.
+    std::unique_ptr<GpuEffectRenderer> gpu;
+    if (GpuEffectRenderer::hasPixelEffects(effects) && GpuEffectRenderer::supports(effects)) {
+        QString gpuError;
+        gpu = GpuEffectRenderer::create(&gpuError);
+        if (!gpu) qWarning().noquote() << "SimpliFX: GPU effects unavailable, using CPU:" << gpuError;
+    }
+    // encodedFrame still holds the previous converted frame. When the same source image is encoded again
+    // (held frames, gaps, slow-down duplicates) the effects + colour conversion are skipped entirely.
+    qint64 lastEncodedKey = 0;
+    bool haveEncodedFrame = false;
     auto encodeImage = [&](const QImage &raw, qint64 requestedDurationTicks = 3000) -> bool {
         if (nextVideoPtsTicks >= targetVideoTicks) return true;
-        QImage image = applyVideoEffects(raw, effects).scaled(encoder->width, encoder->height, Qt::IgnoreAspectRatio, Qt::SmoothTransformation)
-            .convertToFormat(QImage::Format_RGBA8888);
-        code = av_frame_make_writable(encodedFrame);
+        code = av_frame_make_writable(encodedFrame);   // keeps the existing pixel data if it has to reallocate
         if (code < 0) return false;
-        toYuv = sws_getCachedContext(toYuv, image.width(), image.height(), AV_PIX_FMT_RGBA,
-            encoder->width, encoder->height, encoder->pix_fmt, SWS_BICUBIC, nullptr, nullptr, nullptr);
-        if (!toYuv) { code = AVERROR(ENOMEM); return false; }
-        const uint8_t *sourceData[4] = {image.constBits(), nullptr, nullptr, nullptr};
-        const int sourceStride[4] = {static_cast<int>(image.bytesPerLine()), 0, 0, 0};
-        sws_scale(toYuv, sourceData, sourceStride, 0, image.height(), encodedFrame->data, encodedFrame->linesize);
+        const qint64 imageKey = raw.cacheKey();
+        if (!haveEncodedFrame || imageKey != lastEncodedKey) {
+            QImage image;
+            if (gpu) {
+                image = gpu->render(raw, effects, QSize(encoder->width, encoder->height));
+                if (image.isNull()) {
+                    qWarning().noquote() << "SimpliFX: GPU render failed, using CPU:" << gpu->lastError();
+                    gpu.reset();
+                }
+            }
+            if (image.isNull()) {
+                image = applyVideoEffects(raw, effects).scaled(encoder->width, encoder->height, Qt::IgnoreAspectRatio, Qt::SmoothTransformation)
+                    .convertToFormat(QImage::Format_RGBA8888);
+            }
+            toYuv = sws_getCachedContext(toYuv, image.width(), image.height(), AV_PIX_FMT_RGBA,
+                encoder->width, encoder->height, encoder->pix_fmt, SWS_BICUBIC, nullptr, nullptr, nullptr);
+            if (!toYuv) { code = AVERROR(ENOMEM); return false; }
+            const uint8_t *sourceData[4] = {image.constBits(), nullptr, nullptr, nullptr};
+            const int sourceStride[4] = {static_cast<int>(image.bytesPerLine()), 0, 0, 0};
+            sws_scale(toYuv, sourceData, sourceStride, 0, image.height(), encodedFrame->data, encodedFrame->linesize);
+            lastEncodedKey = imageKey;
+            haveEncodedFrame = true;
+        }
         encodedFrame->pts = nextVideoPtsTicks;
         encodedFrame->duration = std::min(requestedDurationTicks, targetVideoTicks - nextVideoPtsTicks);
         videoFrameDurations[encodedFrame->pts] = encodedFrame->duration;
@@ -706,7 +741,7 @@ bool MediaEngine::renderVideo(const QString &outputPath, std::vector<VideoSegmen
         if (!openInput(segment.path, input, error)) { ok = false; break; }
         int videoIndex = -1;
         Decoder decoder;
-        if (!openDecoder(input.format, AVMEDIA_TYPE_VIDEO, videoIndex, decoder, error)) { ok = false; break; }
+        if (!openDecoder(input.format, AVMEDIA_TYPE_VIDEO, videoIndex, decoder, error, true)) { ok = false; break; }
         Frame decoded;
         Packet packet;
         if (!decoded.value || !packet.value) { ok = false; code = AVERROR(ENOMEM); break; }
@@ -1073,9 +1108,9 @@ AudioBuffer MediaEngine::decodeAudioAndStretch(const QString &path, double pitch
         stretch.setTransposeSemitones(static_cast<float>(pitchSemitones));
         // A plain process() call leaves the output delayed by the stretcher's latency (~tens of ms), and
         // the tail is cut off. That delay stacked up on every IHTX pass. exact() pre-rolls the start and
-        // flushes the tail so the output lines up with the input. It needs at least seekLength() input
-        // frames, so very short clips are zero-padded and trimmed back afterwards.
-        const int paddedInput = std::max(inputFrames, static_cast<int>(stretch.seekLength()) + 1);
+        // flushes the tail so the output lines up with the input. It needs at least outputSeekLength(rate)
+        // input frames (this grows with speed), so very short clips are zero-padded and trimmed back afterwards.
+        const int paddedInput = std::max(inputFrames, stretch.outputSeekLength(static_cast<float>(speed)) + 1);
         const int paddedOutput = std::max(outputFrames, static_cast<int>(std::llround(paddedInput / speed)));
         left.resize(static_cast<size_t>(paddedInput), 0.0f);
         right.resize(static_cast<size_t>(paddedInput), 0.0f);
