@@ -37,7 +37,7 @@ public:
 
     // Scales `source` to `outputSize`, then applies `effects` in order. Returns an
     // RGBA8888 image, or a null image on failure (the caller should fall back to the CPU path).
-    QImage render(const QImage &source, const std::vector<VideoEffect> &effects, const QSize &outputSize);
+    QImage render(const QImage &source, const std::vector<VideoEffect> &effects, const QSize &outputSize, double timeSeconds = 0.0);
 
     QString lastError() const;
 

@@ -118,6 +118,36 @@ void main() {
 }
 )GLSL";
 
+const char *kLabAdjust = R"GLSL(
+uniform float uLightness;
+uniform float uA;
+uniform float uB;
+uniform float uInvert;
+uniform float uDesaturate;
+float toLinear(float c) { return c <= 0.04045 ? c / 12.92 : pow((c + 0.055) / 1.055, 2.4); }
+float toSrgb(float c) { c = max(c, 0.0); return c <= 0.0031308 ? c * 12.92 : 1.055 * pow(c, 1.0 / 2.4) - 0.055; }
+float labF(float t) { return t > 0.0088564517 ? pow(t, 1.0 / 3.0) : 7.787037 * t + 0.137931; }
+float labInv(float t) { return t > 0.20689655 ? t * t * t : (t - 0.137931) / 7.787037; }
+void main() {
+    vec4 px = fetch(pixelCoord());
+    vec3 rgb = vec3(toLinear(px.r), toLinear(px.g), toLinear(px.b));
+    vec3 xyz = vec3(dot(rgb, vec3(0.4124564,0.3575761,0.1804375)),
+                    dot(rgb, vec3(0.2126729,0.7151522,0.0721750)),
+                    dot(rgb, vec3(0.0193339,0.1191920,0.9503041)));
+    vec3 f = vec3(labF(xyz.x / 0.95047), labF(xyz.y), labF(xyz.z / 1.08883));
+    float L = clamp((116.0 * f.y - 16.0) / 100.0 * uLightness, 0.0, 1.0);
+    if (uInvert > 0.5) L = 1.0 - L;
+    float a = (500.0 * (f.x - f.y) / 128.0 + uA) * (1.0 - uDesaturate);
+    float b = (200.0 * (f.y - f.z) / 128.0 + uB) * (1.0 - uDesaturate);
+    float fy = (L * 100.0 + 16.0) / 116.0;
+    vec3 outXYZ = vec3(0.95047 * labInv(fy + a * 128.0 / 500.0), labInv(fy), 1.08883 * labInv(fy - b * 128.0 / 200.0));
+    vec3 outLinear = vec3(dot(outXYZ, vec3(3.2404542,-1.5371385,-0.4985314)),
+                          dot(outXYZ, vec3(-0.9692660,1.8760108,0.0415560)),
+                          dot(outXYZ, vec3(0.0556434,-0.2040259,1.0572252)));
+    fragColor = vec4(clamp(vec3(toSrgb(outLinear.r), toSrgb(outLinear.g), toSrgb(outLinear.b)), 0.0, 1.0), px.a);
+}
+)GLSL";
+
 const char *kInvert = R"GLSL(
 uniform float uMix;
 void main() {
@@ -249,12 +279,96 @@ void main() {
 }
 )GLSL";
 
+const char *kTiles = R"GLSL(
+uniform vec2 uTiles;
+void main() {
+    ivec2 p = pixelCoord();
+    ivec2 tileSize = max(ivec2(1), ivec2(uSize / max(uTiles, vec2(1.0))));
+    fragColor = texelFetch(uTex, p % tileSize, 0);
+}
+)GLSL";
+
+const char *kShake = R"GLSL(
+uniform vec4 uShake; // x/y amplitude fractions, rotate, zoom
+uniform float uTime;
+void main() {
+    vec2 p = vec2(pixelCoord());
+    vec2 center = uSize * 0.5;
+    vec2 offset = vec2(sin(uTime * 17.13) + 0.45 * sin(uTime * 31.7),
+                       cos(uTime * 13.37) + 0.4 * sin(uTime * 27.1)) * uSize * uShake.xy * 0.005;
+    float angle = uShake.z > 0.5 ? 0.035 * sin(uTime * 11.3) : 0.0;
+    vec2 d = (p - center - offset) / max(1.0, uShake.w);
+    vec2 s = center + vec2(d.x * cos(angle) + d.y * sin(angle), -d.x * sin(angle) + d.y * cos(angle));
+    fragColor = fetch(roundToPixel(s));
+}
+)GLSL";
+
+const char *kScroll = R"GLSL(
+uniform vec4 uScroll; // speed xy, offset xy
+uniform float uTime;
+void main() {
+    ivec2 size = ivec2(uSize);
+    vec2 p = vec2(pixelCoord()) + (uScroll.xy * uTime + uScroll.zw) * uSize;
+    ivec2 s = ivec2(mod(mod(floor(p), vec2(size)) + vec2(size), vec2(size)));
+    fragColor = texelFetch(uTex, s, 0);
+}
+)GLSL";
+
+const char *kChannelBlend = R"GLSL(
+uniform vec4 uWeights[4];
+uniform vec4 uOffsets;
+void main() {
+    vec4 p = fetch(pixelCoord());
+    vec4 o = vec4(dot(uWeights[0], p) + uOffsets.r,
+                  dot(uWeights[1], p) + uOffsets.g,
+                  dot(uWeights[2], p) + uOffsets.b,
+                  dot(uWeights[3], p) + uOffsets.a);
+    fragColor = clamp(o, 0.0, 1.0);
+}
+)GLSL";
+
+const char *kColorCurves = R"GLSL(
+uniform sampler2D uCurveLut;
+float curveValue(float value, int channel) {
+    int x = int(floor(clamp(value, 0.0, 1.0) * 255.0 + 0.5));
+    return texelFetch(uCurveLut, ivec2(x, 0), 0)[channel];
+}
+void main() {
+    vec4 px = fetch(pixelCoord());
+    float r = curveValue(curveValue(px.r, 0), 1);
+    float g = curveValue(curveValue(px.g, 0), 2);
+    float b = curveValue(curveValue(px.b, 0), 3);
+    fragColor = vec4(r, g, b, px.a);
+}
+)GLSL";
+
+double curveLookup(const std::vector<CurvePoint> &points, double x, bool smooth)
+{
+    if (points.size() < 2) return x;
+    const auto upper = std::upper_bound(points.begin(), points.end(), x,
+        [](double value, const CurvePoint &point) { return value < point.x; });
+    if (upper == points.begin()) return points.front().y;
+    if (upper == points.end()) return points.back().y;
+    const size_t i = size_t(upper - points.begin() - 1);
+    const CurvePoint &a = points[i], &b = points[i + 1];
+    const double t = std::clamp((x - a.x) / std::max(1e-9, b.x - a.x), 0.0, 1.0);
+    if (!smooth) return std::clamp(a.y + (b.y - a.y) * t, 0.0, 1.0);
+    const double y0 = points[i == 0 ? i : i - 1].y;
+    const double y3 = points[std::min(i + 2, points.size() - 1)].y;
+    const double t2 = t * t, t3 = t2 * t;
+    return std::clamp(0.5 * ((2.0 * a.y) + (-y0 + b.y) * t + (2.0 * y0 - 5.0 * a.y + 4.0 * b.y - y3) * t2
+        + (-y0 + 3.0 * a.y - 3.0 * b.y + y3) * t3), 0.0, 1.0);
+}
+
 bool isPixelEffect(const QString &type)
 {
     return type == QLatin1String("HSL Adjust") || type == QLatin1String("Color Corrector (Secondary)")
         || type == QLatin1String("Invert") || type == QLatin1String("Swirl") || type == QLatin1String("Wave")
         || type == QLatin1String("Mirror") || type == QLatin1String("Pinch/Punch") || type == QLatin1String("Threshold")
-        || type == QLatin1String("Gradient Map") || type == QLatin1String("Dunaj Flip") || type == QLatin1String("Pan/Crop");
+        || type == QLatin1String("Gradient Map") || type == QLatin1String("Dunaj Flip") || type == QLatin1String("Pan/Crop")
+        || type == QLatin1String("Tiles") || type == QLatin1String("Shake") || type == QLatin1String("Scroll")
+        || type == QLatin1String("Channel Blend") || type == QLatin1String("Channel blend")
+        || type == QLatin1String("LAB Adjust") || type == QLatin1String("Color Curves");
 }
 
 } // namespace
@@ -267,6 +381,7 @@ struct GpuEffectRenderer::Impl {
     std::map<QString, std::unique_ptr<QOpenGLShaderProgram>> programs;
     std::unique_ptr<QOpenGLFramebufferObject> targets[2];
     GLuint sourceTexture = 0;
+    GLuint curveTexture = 0;
     QSize sourceSize;
     bool gles = false;
     bool ready = false;
@@ -279,6 +394,7 @@ struct GpuEffectRenderer::Impl {
             targets[0].reset();
             targets[1].reset();
             if (sourceTexture) gl.glDeleteTextures(1, &sourceTexture);
+            if (curveTexture) gl.glDeleteTextures(1, &curveTexture);
             vao.destroy();
             context.doneCurrent();
         }
@@ -371,7 +487,7 @@ struct GpuEffectRenderer::Impl {
     }
 
     // Runs one effect. `applied` is false when the effect is a no-op (nothing was drawn).
-    bool applyEffect(const VideoEffect &effect, GLuint input, QOpenGLFramebufferObject *target, bool *applied)
+    bool applyEffect(const VideoEffect &effect, GLuint input, QOpenGLFramebufferObject *target, bool *applied, double timeSeconds)
     {
         *applied = true;
         const double w = target->width();
@@ -390,6 +506,46 @@ struct GpuEffectRenderer::Impl {
             const double angle = std::clamp(effect.hue, 0.0, 360.0) * kPi / 180.0;
             return draw(program(type, kColorCorrectorSecondary), input, target, [&](QOpenGLShaderProgram &p) {
                 p.setUniformValue("uRot", QVector2D(float(std::cos(angle)), float(std::sin(angle))));
+            });
+        }
+        if (type == QLatin1String("LAB Adjust")) {
+            return draw(program(type, kLabAdjust), input, target, [&](QOpenGLShaderProgram &p) {
+                p.setUniformValue("uLightness", float(std::clamp(effect.labLightness, 0.0, 2.0)));
+                p.setUniformValue("uA", float(std::clamp(effect.labA, -1.0, 1.0)));
+                p.setUniformValue("uB", float(std::clamp(effect.labB, -1.0, 1.0)));
+                p.setUniformValue("uInvert", effect.invertLuminance ? 1.0f : 0.0f);
+                p.setUniformValue("uDesaturate", float(std::clamp(effect.labDesaturate, 0.0, 1.0)));
+            });
+        }
+        if (type == QLatin1String("Color Curves")) {
+            QImage lut(256, 1, QImage::Format_RGBA8888);
+            for (int i = 0; i < 256; ++i) {
+                const double value = i / 255.0;
+                const int all = qRound(curveLookup(effect.curves[0], value, effect.smoothCurves) * 255.0);
+                const int red = qRound(curveLookup(effect.curves[1], value, effect.smoothCurves) * 255.0);
+                const int green = qRound(curveLookup(effect.curves[2], value, effect.smoothCurves) * 255.0);
+                const int blue = qRound(curveLookup(effect.curves[3], value, effect.smoothCurves) * 255.0);
+                uchar *pixel = lut.scanLine(0) + i * 4;
+                pixel[0] = uchar(all);
+                pixel[1] = uchar(red);
+                pixel[2] = uchar(green);
+                pixel[3] = uchar(blue);
+            }
+            if (!curveTexture) gl.glGenTextures(1, &curveTexture);
+            gl.glActiveTexture(GL_TEXTURE1);
+            gl.glBindTexture(GL_TEXTURE_2D, curveTexture);
+            gl.glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+            gl.glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+            gl.glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+            gl.glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+            gl.glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
+            gl.glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, 256, 1, 0, GL_RGBA, GL_UNSIGNED_BYTE, lut.constBits());
+            gl.glActiveTexture(GL_TEXTURE0);
+            return draw(program(type, kColorCurves), input, target, [&](QOpenGLShaderProgram &p) {
+                gl.glActiveTexture(GL_TEXTURE1);
+                gl.glBindTexture(GL_TEXTURE_2D, curveTexture);
+                p.setUniformValue("uCurveLut", 1);
+                gl.glActiveTexture(GL_TEXTURE0);
             });
         }
         if (type == QLatin1String("Invert")) {
@@ -484,11 +640,48 @@ struct GpuEffectRenderer::Impl {
                 p.setUniformValue("uRot", QVector2D(float(std::cos(angle)), float(std::sin(angle))));
             });
         }
+        if (type == QLatin1String("Tiles")) {
+            return draw(program(type, kTiles), input, target, [&](QOpenGLShaderProgram &p) {
+                p.setUniformValue("uTiles", QVector2D(float(std::clamp(effect.tilesX, 1, 10)), float(std::clamp(effect.tilesY, 1, 10))));
+            });
+        }
+        if (type == QLatin1String("Shake")) {
+            return draw(program(type, kShake), input, target, [&](QOpenGLShaderProgram &p) {
+                p.setUniformValue("uShake", QVector4D(float(std::clamp(effect.shakeX, 0.0, 100.0)),
+                    float(std::clamp(effect.shakeY, 0.0, 100.0)), effect.shakeRotate ? 1.0f : 0.0f,
+                    float(std::clamp(effect.shakeZoom, 1.0, 3.0))));
+                p.setUniformValue("uTime", float(timeSeconds));
+            });
+        }
+        if (type == QLatin1String("Scroll")) {
+            return draw(program(type, kScroll), input, target, [&](QOpenGLShaderProgram &p) {
+                p.setUniformValue("uScroll", QVector4D(float(std::clamp(effect.scrollSpeedX, 0.0, 1.0)),
+                    float(std::clamp(effect.scrollSpeedY, 0.0, 1.0)), float(std::clamp(effect.scrollOffsetX, 0.0, 1.0)),
+                    float(std::clamp(effect.scrollOffsetY, 0.0, 1.0))));
+                p.setUniformValue("uTime", float(timeSeconds));
+            });
+        }
+        if (type == QLatin1String("Channel Blend") || type == QLatin1String("Channel blend")) {
+            QVector4D weights[4];
+            float offsets[4] = {};
+            for (int row = 0; row < 4; ++row) {
+                auto values = effect.channelRows[size_t(row)];
+                double sum = values[0] + values[1] + values[2] + values[3];
+                if (effect.channelNormalize && std::abs(sum) > 1e-12)
+                    for (int col = 0; col < 4; ++col) values[size_t(col)] /= sum;
+                weights[row] = QVector4D(float(values[0]), float(values[1]), float(values[2]), float(values[3]));
+                offsets[row] = float(values[4]);
+            }
+            return draw(program(type, kChannelBlend), input, target, [&](QOpenGLShaderProgram &p) {
+                p.setUniformValueArray("uWeights", weights, 4);
+                p.setUniformValue("uOffsets", QVector4D(offsets[0], offsets[1], offsets[2], offsets[3]));
+            });
+        }
         *applied = false;   // "Slow Down" and unknown types do not touch pixels
         return true;
     }
 
-    QImage renderFrame(const QImage &source, const std::vector<VideoEffect> &effects, const QSize &outputSize)
+    QImage renderFrame(const QImage &source, const std::vector<VideoEffect> &effects, const QSize &outputSize, double timeSeconds)
     {
         if (!ensureTargets(outputSize)) return {};
         const QImage rgba = source.format() == QImage::Format_RGBA8888 ? source : source.convertToFormat(QImage::Format_RGBA8888);
@@ -498,7 +691,7 @@ struct GpuEffectRenderer::Impl {
         int current = 0;
         for (const VideoEffect &effect : effects) {
             bool applied = false;
-            if (!applyEffect(effect, targets[current]->texture(), targets[1 - current].get(), &applied)) return {};
+            if (!applyEffect(effect, targets[current]->texture(), targets[1 - current].get(), &applied, timeSeconds)) return {};
             if (applied) current = 1 - current;
         }
 
@@ -575,11 +768,11 @@ std::unique_ptr<GpuEffectRenderer> GpuEffectRenderer::create(QString *error)
     return renderer;
 }
 
-QImage GpuEffectRenderer::render(const QImage &source, const std::vector<VideoEffect> &effects, const QSize &outputSize)
+QImage GpuEffectRenderer::render(const QImage &source, const std::vector<VideoEffect> &effects, const QSize &outputSize, double timeSeconds)
 {
     if (!d->ready || source.isNull() || outputSize.isEmpty()) return {};
     if (!d->makeCurrent()) return {};
-    return d->renderFrame(source, effects, outputSize);
+    return d->renderFrame(source, effects, outputSize, timeSeconds);
 }
 
 } // namespace simpli

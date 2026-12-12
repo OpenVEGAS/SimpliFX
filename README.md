@@ -38,6 +38,28 @@ All formats saved as a properitary binary format. Make sure formats can be backw
 - Qt6
 - Signalsmith Stretch (already in /libs/)
 
+## Mobile builds
+
+SimpliFX has a touch layout for Android phones and iPhones. The desktop dock layout remains available on PC. Android and iOS builds are made locally on a Mac; the GitHub Actions release workflow continues to build the PC packages only. APK and IPA signing and store submission are manual.
+
+Install Qt 6.12.1 with the Android arm64-v8a and iOS components, along with Xcode. For Android, also install the Android SDK, NDK, and a compatible JDK. The packaging helper detects an NDK installed under the SDK; for the FFmpeg compile step, set `ANDROID_NDK_ROOT` to your installed NDK directory (for example, `$ANDROID_SDK_ROOT/ndk/28.2.13676358`).
+
+The Homebrew FFmpeg install is for the Mac desktop build. For mobile, build FFmpeg from source with the matching Android NDK or iOS SDK. The helper installs both the target libraries and their matching headers into a prefix SimpliFX can use:
+
+```sh
+git clone https://git.ffmpeg.org/ffmpeg.git ~/src/ffmpeg
+
+scripts/compile-ffmpeg-mobile.sh android ~/src/ffmpeg
+scripts/package-mobile.sh android build/ffmpeg/android-arm64
+
+scripts/compile-ffmpeg-mobile.sh ios ~/src/ffmpeg
+scripts/package-mobile.sh ios build/ffmpeg/ios-arm64
+```
+
+Set `ANDROID_NDK_ROOT` before the Android FFmpeg build (optionally set `ANDROID_API_LEVEL`; the default is 23). Build and package with the same NDK version; the packaging helper checks that the NDK's C++ runtime provides symbols required by the installed Qt Android libraries. The helper also finds Ninja in the Qt tools directory or on `PATH`. The Android package build uses Qt's Android deployment path. The iOS FFmpeg build uses Xcode's iPhoneOS SDK; Qt 6.12 targets iOS 18 and newer. The iOS app build creates an Xcode project under `build/ios-arm64`; use Xcode to select provisioning, sign, archive, and export an IPA when ready. Set `QT_ROOT` if Qt 6.12.1 is installed somewhere other than `~/Qt/6.12.1`.
+
+Mobile builds currently target Android arm64 and iOS arm64. Desktop builds continue to use the existing GitHub Actions release workflow.
+
 ## Filters
 - HSL Adjust: Args: Add to hue: (slider range of 0 to 1) (default: 0) Saturation: (slider range of 0 to 2) (default: 1) Luminance (slider range of 0 to 2) (default: 1)
 - Invert: Args: Blend amount: (slider range of 0 to 1) (default: 1)

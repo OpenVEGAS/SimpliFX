@@ -4,6 +4,7 @@
 #include <QColor>
 #include <QString>
 #include <functional>
+#include <array>
 
 #include <vector>
 
@@ -36,6 +37,11 @@ struct GradientStop {
     QColor color = QColor(0, 0, 0, 0);
 };
 
+struct CurvePoint {
+    double x = 0.0;
+    double y = 0.0;
+};
+
 struct VideoEffect {
     QString type;
     double hue = 0.0;
@@ -64,12 +70,40 @@ struct VideoEffect {
     double cropBottom = 0.0;
     bool flipHorizontal = true;
     bool flipVertical = false;
+    int tilesX = 3;
+    int tilesY = 3;
+    double shakeX = 10.0;
+    double shakeY = 10.0;
+    bool shakeRotate = false;
+    double shakeZoom = 1.0;
+    double scrollSpeedX = 0.1;
+    double scrollSpeedY = 0.1;
+    double scrollOffsetX = 0.0;
+    double scrollOffsetY = 0.0;
+    bool channelNormalize = false;
+    std::array<std::array<double, 5>, 4> channelRows = {{{{1,0,0,0,0}},{{0,1,0,0,0}},{{0,0,1,0,0}},{{0,0,0,1,0}}}};
+    double labLightness = 1.0;
+    double labA = 0.0;
+    double labB = 0.0;
+    bool invertLuminance = false;
+    double labDesaturate = 0.0;
+    std::array<std::vector<CurvePoint>, 4> curves = [] {
+        std::array<std::vector<CurvePoint>, 4> result;
+        for (auto &curve : result) curve = {{0.0, 0.0}, {1.0, 1.0}};
+        return result;
+    }();
+    bool smoothCurves = true;
 };
 
 struct AudioEffect {
     QString type;
     int bits = 8;
     int downsample = 1;
+    double vibratoGainDb = 0.0;
+    double vibratoSemitones = 12.0;
+    double vibratoFrequency = 1.0;
+    bool vibratoBlend = false;
+    std::vector<CurvePoint> vibratoPoints = {{0.0, -1.0}, {0.5, 1.0}, {1.0, -1.0}};
 };
 
 struct VideoSegment {
@@ -84,7 +118,7 @@ public:
     static QImage decodeVideoFrame(const QString &path, qint64 timestampUs);
     static AudioBuffer decodeAudioAndStretch(const QString &path, double pitchSemitones, double speed,
         QString *error = nullptr, std::function<void(int)> progress = {});
-    static QImage applyVideoEffects(const QImage &source, const std::vector<VideoEffect> &effects);
+    static QImage applyVideoEffects(const QImage &source, const std::vector<VideoEffect> &effects, double timeSeconds = 0.0);
     static AudioBuffer applyAudioEffects(AudioBuffer source, const std::vector<AudioEffect> &effects);
     static bool renderVideo(const QString &outputPath, std::vector<VideoSegment> segments,
         const std::vector<VideoEffect> &effects, const std::vector<double> &pitchSemitones, double speed,

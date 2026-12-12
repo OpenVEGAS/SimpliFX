@@ -30,6 +30,11 @@ extern "C" {
 namespace simpli {
 namespace {
 
+// Render positions use 90 kHz ticks for precise clip boundaries. MPEG-4 Part 2
+// rejects a 1/90000 encoder time base because its time-increment field is limited
+// to 16 bits, so timestamps are rescaled at the encoder boundary.
+constexpr AVRational kRenderTimeBase{1, 90000};
+
 QString ffmpegError(int code)
 {
     char message[AV_ERROR_MAX_STRING_SIZE] = {};
@@ -56,6 +61,52 @@ struct Packet {
     AVPacket *value = av_packet_alloc();
     ~Packet() { av_packet_free(&value); }
 };
+
+double srgbToLinear(double value) { return value <= 0.04045 ? value / 12.92 : std::pow((value + 0.055) / 1.055, 2.4); }
+double linearToSrgb(double value) { value = std::max(0.0, value); return value <= 0.0031308 ? value * 12.92 : 1.055 * std::pow(value, 1.0 / 2.4) - 0.055; }
+double labForward(double value) { return value > 0.0088564517 ? std::cbrt(value) : 7.787037 * value + 0.137931; }
+double labInverse(double value) { return value > 0.20689655 ? value * value * value : (value - 0.137931) / 7.787037; }
+
+std::array<double, 3> rgbToLab(const std::array<double, 3> &rgb)
+{
+    const double r = srgbToLinear(rgb[0]), g = srgbToLinear(rgb[1]), b = srgbToLinear(rgb[2]);
+    const double x = 0.4124564 * r + 0.3575761 * g + 0.1804375 * b;
+    const double y = 0.2126729 * r + 0.7151522 * g + 0.0721750 * b;
+    const double z = 0.0193339 * r + 0.1191920 * g + 0.9503041 * b;
+    const double fx = labForward(x / 0.95047), fy = labForward(y), fz = labForward(z / 1.08883);
+    return {(116.0 * fy - 16.0) / 100.0, 500.0 * (fx - fy) / 128.0, 200.0 * (fy - fz) / 128.0};
+}
+
+std::array<double, 3> labToRgb(double lightness, double a, double b)
+{
+    const double fy = (lightness * 100.0 + 16.0) / 116.0;
+    const double x = 0.95047 * labInverse(fy + a * 128.0 / 500.0);
+    const double y = labInverse(fy);
+    const double z = 1.08883 * labInverse(fy - b * 128.0 / 200.0);
+    const double r = 3.2404542 * x - 1.5371385 * y - 0.4985314 * z;
+    const double g = -0.9692660 * x + 1.8760108 * y + 0.0415560 * z;
+    const double blue = 0.0556434 * x - 0.2040259 * y + 1.0572252 * z;
+    return {std::clamp(linearToSrgb(r), 0.0, 1.0), std::clamp(linearToSrgb(g), 0.0, 1.0), std::clamp(linearToSrgb(blue), 0.0, 1.0)};
+}
+
+double evaluateCurve(const std::vector<CurvePoint> &points, double x, bool smooth)
+{
+    if (points.size() < 2) return x;
+    const auto upper = std::upper_bound(points.begin(), points.end(), x,
+        [](double value, const CurvePoint &point) { return value < point.x; });
+    if (upper == points.begin()) return points.front().y;
+    if (upper == points.end()) return points.back().y;
+    const size_t i = size_t(upper - points.begin() - 1);
+    const CurvePoint &a = points[i], &b = points[i + 1];
+    const double t = std::clamp((x - a.x) / std::max(1e-9, b.x - a.x), 0.0, 1.0);
+    if (!smooth) return std::clamp(a.y + (b.y - a.y) * t, 0.0, 1.0);
+    const double y0 = points[i == 0 ? i : i - 1].y;
+    const double y3 = points[std::min(i + 2, points.size() - 1)].y;
+    const double t2 = t * t, t3 = t2 * t;
+    const double value = 0.5 * ((2.0 * a.y) + (-y0 + b.y) * t + (2.0 * y0 - 5.0 * a.y + 4.0 * b.y - y3) * t2
+        + (-y0 + 3.0 * a.y - 3.0 * b.y + y3) * t3);
+    return std::clamp(value, 0.0, 1.0);
+}
 
 bool openInput(const QString &path, InputFile &input, QString *error)
 {
@@ -200,7 +251,7 @@ QImage MediaEngine::decodeVideoFrame(const QString &path, qint64 timestampUs)
     return image;
 }
 
-QImage MediaEngine::applyVideoEffects(const QImage &source, const std::vector<VideoEffect> &effects)
+QImage MediaEngine::applyVideoEffects(const QImage &source, const std::vector<VideoEffect> &effects, double timeSeconds)
 {
     if (source.isNull()) return {};
     QImage image = source.convertToFormat(QImage::Format_ARGB32);
@@ -217,6 +268,41 @@ QImage MediaEngine::applyVideoEffects(const QImage &source, const std::vector<Vi
                     if (hue >= 0) hue = std::fmod(hue + effect.hue, 1.0);
                     line[x] = QColor::fromHslF(hue, std::clamp(saturation * effect.saturation, 0.0, 1.0),
                         std::clamp(lightness * effect.luminance, 0.0, 1.0), alpha).rgba();
+                }
+            }
+        } else if (effect.type == QStringLiteral("LAB Adjust")) {
+            const double lightness = std::clamp(effect.labLightness, 0.0, 2.0);
+            const double adjustmentA = std::clamp(effect.labA, -1.0, 1.0);
+            const double adjustmentB = std::clamp(effect.labB, -1.0, 1.0);
+            const double desaturate = std::clamp(effect.labDesaturate, 0.0, 1.0);
+            for (int y = 0; y < height; ++y) {
+                auto *line = reinterpret_cast<QRgb *>(image.scanLine(y));
+                for (int x = 0; x < width; ++x) {
+                    const QRgb pixel = line[x];
+                    auto lab = rgbToLab({qRed(pixel) / 255.0, qGreen(pixel) / 255.0, qBlue(pixel) / 255.0});
+                    lab[0] = std::clamp(lab[0] * lightness, 0.0, 1.0);
+                    if (effect.invertLuminance) lab[0] = 1.0 - lab[0];
+                    lab[1] = (lab[1] + adjustmentA) * (1.0 - desaturate);
+                    lab[2] = (lab[2] + adjustmentB) * (1.0 - desaturate);
+                    const auto rgb = labToRgb(lab[0], lab[1], lab[2]);
+                    line[x] = qRgba(qRound(rgb[0] * 255.0), qRound(rgb[1] * 255.0), qRound(rgb[2] * 255.0), qAlpha(pixel));
+                }
+            }
+        } else if (effect.type == QStringLiteral("Color Curves")) {
+            std::array<std::array<int, 256>, 4> lookup{};
+            for (int channel = 0; channel < 4; ++channel) {
+                for (int i = 0; i < 256; ++i) {
+                    lookup[size_t(channel)][size_t(i)] = qRound(evaluateCurve(effect.curves[size_t(channel)], i / 255.0, effect.smoothCurves) * 255.0);
+                }
+            }
+            for (int y = 0; y < height; ++y) {
+                auto *line = reinterpret_cast<QRgb *>(image.scanLine(y));
+                for (int x = 0; x < width; ++x) {
+                    const QRgb pixel = line[x];
+                    const int red = lookup[1][size_t(lookup[0][size_t(qRed(pixel))])];
+                    const int green = lookup[2][size_t(lookup[0][size_t(qGreen(pixel))])];
+                    const int blue = lookup[3][size_t(lookup[0][size_t(qBlue(pixel))])];
+                    line[x] = qRgba(red, green, blue, qAlpha(pixel));
                 }
             }
         } else if (effect.type == QStringLiteral("Color Corrector (Secondary)")) {
@@ -403,6 +489,62 @@ QImage MediaEngine::applyVideoEffects(const QImage &source, const std::vector<Vi
             const int bottom = qRound(std::clamp(effect.cropBottom, 0.0, 0.45) * height);
             const QRect crop(left, top, std::max(1, width - left - right), std::max(1, height - top - bottom));
             image = rotated.copy(crop).scaled(width, height, Qt::IgnoreAspectRatio, Qt::SmoothTransformation);
+        } else if (effect.type == QStringLiteral("Tiles")) {
+            const QImage copy = image.copy();
+            const int tileWidth = std::max(1, width / std::clamp(effect.tilesX, 1, 10));
+            const int tileHeight = std::max(1, height / std::clamp(effect.tilesY, 1, 10));
+            for (int y = 0; y < height; ++y) {
+                auto *dst = reinterpret_cast<QRgb *>(image.scanLine(y));
+                const auto *src = reinterpret_cast<const QRgb *>(copy.constScanLine(y % tileHeight));
+                for (int x = 0; x < width; ++x) dst[x] = src[x % tileWidth];
+            }
+        } else if (effect.type == QStringLiteral("Shake")) {
+            const QImage copy = image.copy();
+            const double offsetX = (std::sin(timeSeconds * 17.13) + 0.45 * std::sin(timeSeconds * 31.7)) * width * std::clamp(effect.shakeX, 0.0, 100.0) * 0.005;
+            const double offsetY = (std::cos(timeSeconds * 13.37) + 0.4 * std::sin(timeSeconds * 27.1)) * height * std::clamp(effect.shakeY, 0.0, 100.0) * 0.005;
+            const double angle = effect.shakeRotate ? 0.035 * std::sin(timeSeconds * 11.3) : 0.0;
+            const double zoom = std::clamp(effect.shakeZoom, 1.0, 3.0);
+            for (int y = 0; y < height; ++y) {
+                auto *dst = reinterpret_cast<QRgb *>(image.scanLine(y));
+                for (int x = 0; x < width; ++x) {
+                    const double dx = (x - width * 0.5 - offsetX) / zoom;
+                    const double dy = (y - height * 0.5 - offsetY) / zoom;
+                    const int sx = std::clamp(qRound(width * 0.5 + dx * std::cos(angle) + dy * std::sin(angle)), 0, width - 1);
+                    const int sy = std::clamp(qRound(height * 0.5 - dx * std::sin(angle) + dy * std::cos(angle)), 0, height - 1);
+                    dst[x] = reinterpret_cast<const QRgb *>(copy.constScanLine(sy))[sx];
+                }
+            }
+        } else if (effect.type == QStringLiteral("Scroll")) {
+            const QImage copy = image.copy();
+            const int offsetX = qRound((std::clamp(effect.scrollSpeedX, 0.0, 1.0) * timeSeconds + std::clamp(effect.scrollOffsetX, 0.0, 1.0)) * width);
+            const int offsetY = qRound((std::clamp(effect.scrollSpeedY, 0.0, 1.0) * timeSeconds + std::clamp(effect.scrollOffsetY, 0.0, 1.0)) * height);
+            for (int y = 0; y < height; ++y) {
+                auto *dst = reinterpret_cast<QRgb *>(image.scanLine(y));
+                const int sy = ((y + offsetY) % height + height) % height;
+                const auto *src = reinterpret_cast<const QRgb *>(copy.constScanLine(sy));
+                for (int x = 0; x < width; ++x) dst[x] = src[((x + offsetX) % width + width) % width];
+            }
+        } else if (effect.type == QStringLiteral("Channel Blend") || effect.type == QStringLiteral("Channel blend")) {
+            for (int y = 0; y < height; ++y) {
+                auto *line = reinterpret_cast<QRgb *>(image.scanLine(y));
+                for (int x = 0; x < width; ++x) {
+                    const QRgb p = line[x];
+                    const double in[4] = {qRed(p) / 255.0, qGreen(p) / 255.0, qBlue(p) / 255.0, qAlpha(p) / 255.0};
+                    int out[4] = {};
+                    for (int row = 0; row < 4; ++row) {
+                        const auto &weights = effect.channelRows[size_t(row)];
+                        double sum = weights[0] + weights[1] + weights[2] + weights[3];
+                        double value = 0.0;
+                        for (int col = 0; col < 4; ++col) {
+                            const double weight = effect.channelNormalize && std::abs(sum) > 1e-12 ? weights[size_t(col)] / sum : weights[size_t(col)];
+                            value += in[col] * weight;
+                        }
+                        value += weights[4];
+                        out[row] = qRound(std::clamp(value, 0.0, 1.0) * 255.0);
+                    }
+                    line[x] = qRgba(out[0], out[1], out[2], out[3]);
+                }
+            }
         }
     }
     return image;
@@ -413,21 +555,67 @@ AudioBuffer MediaEngine::applyAudioEffects(AudioBuffer source, const std::vector
     if (source.channels <= 0) return source;
     const qint64 frames = source.frameCount();
     for (const AudioEffect &effect : effects) {
-        if (effect.type != QStringLiteral("Bitcrusher")) continue;
-        const int bits = std::clamp(effect.bits, 1, 16);
-        const int downsample = std::clamp(effect.downsample, 1, 64);
-        const double levels = std::pow(2.0, bits - 1) - 1.0;
-        std::vector<float> held(size_t(source.channels), 0.0f);
-        for (qint64 frame = 0; frame < frames; ++frame) {
-            if (frame % downsample == 0) {
-                for (int channel = 0; channel < source.channels; ++channel) {
-                    const size_t index = size_t(frame) * source.channels + channel;
-                    const double sample = std::clamp<double>(source.interleaved[index], -1.0, 1.0);
-                    held[size_t(channel)] = float(std::round(sample * levels) / levels);
+        if (effect.type == QStringLiteral("Bitcrusher")) {
+            const int bits = std::clamp(effect.bits, 1, 16);
+            const int downsample = std::clamp(effect.downsample, 1, 64);
+            const double levels = std::pow(2.0, bits - 1) - 1.0;
+            std::vector<float> held(size_t(source.channels), 0.0f);
+            for (qint64 frame = 0; frame < frames; ++frame) {
+                if (frame % downsample == 0) {
+                    for (int channel = 0; channel < source.channels; ++channel) {
+                        const size_t index = size_t(frame) * source.channels + channel;
+                        const double sample = std::clamp<double>(source.interleaved[index], -1.0, 1.0);
+                        held[size_t(channel)] = float(std::round(sample * levels) / levels);
+                    }
                 }
+                for (int channel = 0; channel < source.channels; ++channel)
+                    source.interleaved[size_t(frame) * source.channels + channel] = held[size_t(channel)];
             }
-            for (int channel = 0; channel < source.channels; ++channel) {
-                source.interleaved[size_t(frame) * source.channels + channel] = held[size_t(channel)];
+        } else if (effect.type == QStringLiteral("Vibrato") && frames > 0) {
+            const std::vector<float> original = source.interleaved;
+            const auto &points = effect.vibratoPoints;
+            const double gain = std::pow(10.0, std::clamp(effect.vibratoGainDb, -60.0, 24.0) / 20.0);
+            const double semitones = std::clamp(effect.vibratoSemitones, 0.0, 24.0);
+            const double frequency = std::clamp(effect.vibratoFrequency, 0.001, 1000.0);
+            auto graphValue = [&points, &effect](double phase) {
+                if (points.empty()) return 0.0;
+                if (points.size() == 1) return points.front().y;
+                phase -= std::floor(phase);
+                size_t i = 0;
+                while (i + 1 < points.size() && phase > points[i + 1].x) ++i;
+                if (i + 1 >= points.size()) return points.back().y;
+                const CurvePoint &a = points[i], &b = points[i + 1];
+                double t = (phase - a.x) / std::max(1e-9, b.x - a.x);
+                if (effect.vibratoBlend) t = t * t * (3.0 - 2.0 * t);
+                return std::clamp(a.y + (b.y - a.y) * t, -1.0, 1.0);
+            };
+            double sourcePosition = 0.0;
+            constexpr int halfTaps = 16;
+            const double pi = 3.14159265358979323846;
+            for (qint64 frame = 0; frame < frames; ++frame) {
+                const double phase = double(frame) / source.sampleRate * frequency;
+                const double depth = graphValue(phase);
+                const double ratio = std::exp2(semitones * depth / 12.0);
+                const double cutoff = ratio > 1.0 ? 1.0 / ratio : 1.0;
+                const qint64 center = qint64(std::floor(sourcePosition));
+                const double fraction = sourcePosition - std::floor(sourcePosition);
+                for (int channel = 0; channel < source.channels; ++channel) {
+                    double sum = 0.0, weightSum = 0.0;
+                    for (int tap = -halfTaps + 1; tap <= halfTaps; ++tap) {
+                        const double distance = tap - fraction;
+                        const double window = 0.42 + 0.5 * std::cos(pi * distance / halfTaps) + 0.08 * std::cos(2.0 * pi * distance / halfTaps);
+                        const double scaled = cutoff * distance;
+                        const double sinc = std::abs(scaled) < 1e-12 ? 1.0 : std::sin(pi * scaled) / (pi * scaled);
+                        const double weight = cutoff * sinc * window;
+                        qint64 sampleFrame = (center + tap) % frames;
+                        if (sampleFrame < 0) sampleFrame += frames;
+                        sum += original[size_t(sampleFrame) * source.channels + channel] * weight;
+                        weightSum += weight;
+                    }
+                    const double sample = weightSum != 0.0 ? sum / weightSum : original[size_t(center % frames) * source.channels + channel];
+                    source.interleaved[size_t(frame) * source.channels + channel] = float(std::clamp(sample * gain, -1.0, 1.0));
+                }
+                sourcePosition = std::fmod(sourcePosition + ratio, double(frames));
             }
         }
     }
@@ -563,7 +751,7 @@ bool MediaEngine::renderVideo(const QString &outputPath, std::vector<VideoSegmen
     }
     encoder->width = std::max(2, firstDecoder.context->width & ~1);
     encoder->height = std::max(2, firstDecoder.context->height & ~1);
-    encoder->time_base = AVRational{1, 90000};
+    encoder->time_base = AVRational{1, 30};
     encoder->framerate = AVRational{30, 1};
     encoder->pix_fmt = AV_PIX_FMT_YUV420P;
     encoder->bit_rate = 6000000;
@@ -574,7 +762,6 @@ bool MediaEngine::renderVideo(const QString &outputPath, std::vector<VideoSegmen
     code = avcodec_open2(encoder, codec, nullptr);
     if (code >= 0) code = avcodec_parameters_from_context(videoStream->codecpar, encoder);
     videoStream->time_base = encoder->time_base;
-    videoStream->duration = targetVideoTicks;
     AVCodecContext *audioEncoder = nullptr;
     AVStream *audioStream = nullptr;
     if (code >= 0 && !mixedAudio.interleaved.empty()) {
@@ -614,7 +801,7 @@ bool MediaEngine::renderVideo(const QString &outputPath, std::vector<VideoSegmen
         avformat_free_context(output);
         return false;
     }
-    const qint64 targetVideoEndPts = av_rescale_q(targetVideoTicks, encoder->time_base, videoStream->time_base);
+    const qint64 targetVideoEndPts = av_rescale_q(targetVideoTicks, kRenderTimeBase, videoStream->time_base);
     const qint64 targetAudioEndPts = audioStream
         ? av_rescale_q(targetAudioSamples, AVRational{1, mixedAudio.sampleRate}, audioStream->time_base) : 0;
     const qint64 defaultVideoPacketDuration = av_rescale_q(1, AVRational{1, 30}, videoStream->time_base);
@@ -682,18 +869,21 @@ bool MediaEngine::renderVideo(const QString &outputPath, std::vector<VideoSegmen
         if (nextVideoPtsTicks >= targetVideoTicks) return true;
         code = av_frame_make_writable(encodedFrame);   // keeps the existing pixel data if it has to reallocate
         if (code < 0) return false;
-        const qint64 imageKey = raw.cacheKey();
+        const bool animated = std::any_of(effects.begin(), effects.end(), [](const VideoEffect &effect) {
+            return effect.type == QStringLiteral("Shake") || effect.type == QStringLiteral("Scroll");
+        });
+        const qint64 imageKey = raw.cacheKey() ^ (animated ? (nextVideoPtsTicks + 0x9e3779b9) : 0);
         if (!haveEncodedFrame || imageKey != lastEncodedKey) {
             QImage image;
             if (gpu) {
-                image = gpu->render(raw, effects, QSize(encoder->width, encoder->height));
+                image = gpu->render(raw, effects, QSize(encoder->width, encoder->height), nextVideoPtsTicks * av_q2d(kRenderTimeBase));
                 if (image.isNull()) {
                     qWarning().noquote() << "SimpliFX: GPU render failed, using CPU:" << gpu->lastError();
                     gpu.reset();
                 }
             }
             if (image.isNull()) {
-                image = applyVideoEffects(raw, effects).scaled(encoder->width, encoder->height, Qt::IgnoreAspectRatio, Qt::SmoothTransformation)
+                image = applyVideoEffects(raw, effects, nextVideoPtsTicks * av_q2d(kRenderTimeBase)).scaled(encoder->width, encoder->height, Qt::IgnoreAspectRatio, Qt::SmoothTransformation)
                     .convertToFormat(QImage::Format_RGBA8888);
             }
             toYuv = sws_getCachedContext(toYuv, image.width(), image.height(), AV_PIX_FMT_RGBA,
@@ -705,12 +895,13 @@ bool MediaEngine::renderVideo(const QString &outputPath, std::vector<VideoSegmen
             lastEncodedKey = imageKey;
             haveEncodedFrame = true;
         }
-        encodedFrame->pts = nextVideoPtsTicks;
-        encodedFrame->duration = std::min(requestedDurationTicks, targetVideoTicks - nextVideoPtsTicks);
+        const qint64 renderDuration = std::min(requestedDurationTicks, targetVideoTicks - nextVideoPtsTicks);
+        encodedFrame->pts = av_rescale_q(nextVideoPtsTicks, kRenderTimeBase, encoder->time_base);
+        encodedFrame->duration = std::max<qint64>(1, av_rescale_q(renderDuration, kRenderTimeBase, encoder->time_base));
         videoFrameDurations[encodedFrame->pts] = encodedFrame->duration;
         lastVideoFrame = raw;
         ++outputPts;
-        nextVideoPtsTicks += encodedFrame->duration;
+        nextVideoPtsTicks += renderDuration;
         code = avcodec_send_frame(encoder, encodedFrame);
         reportProgress(15 + int(std::min<qint64>(70, nextVideoPtsTicks * 70 / std::max<qint64>(1, targetVideoTicks))));
         return code >= 0 && writePackets();

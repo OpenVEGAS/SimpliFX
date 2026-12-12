@@ -51,11 +51,11 @@ jobs:
             mingw-w64-ucrt-x86_64-qt6-multimedia
             mingw-w64-ucrt-x86_64-ffmpeg
 
-      - name: Install Qt 6.11.2
+      - name: Install Qt 6.12.1
         if: runner.os != 'Windows'
         uses: jurplel/install-qt-action@v4
         with:
-          version: 6.11.2
+          version: 6.12.1
           modules: qtmultimedia
           cache: true
           install-deps: false

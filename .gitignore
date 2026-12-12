@@ -30,6 +30,8 @@ ui_*.h
 Makefile*
 *build-*
 build/
+# Local Android APK release signing key material
+/build/release-signing/
 *.qm
 *.prl
 *.qmlls.ini

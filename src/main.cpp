@@ -1,6 +1,7 @@
 #include <QApplication>
 #include <QAudioFormat>
 #include <QAudioSink>
+#include <QCryptographicHash>
 #include <QBuffer>
 #include <QColor>
 #include <QCheckBox>
@@ -9,6 +10,7 @@
 #include <QComboBox>
 #include <QDataStream>
 #include <QAction>
+#include <QDir>
 #include <QDialog>
 #include <QDialogButtonBox>
 #include <QDesktopServices>
@@ -35,17 +37,24 @@
 #include <QMenuBar>
 #include <QMessageBox>
 #include <QPainter>
+#include <QPainterPath>
 #include <QPaintEvent>
 #include <QPushButton>
 #include <QPixmap>
 #include <QProgressBar>
+#include <QGroupBox>
+#include <QScreen>
+#include <QScroller>
 #include <QScrollArea>
+#include <QSaveFile>
 #include <QSignalBlocker>
 #include <QSettings>
 #include <QSlider>
 #include <QStatusBar>
+#include <QStandardPaths>
 #include <QSpinBox>
 #include <QStackedWidget>
+#include <QTabWidget>
 #include <QTimer>
 #include <QTemporaryDir>
 #include <QTableWidget>
@@ -65,10 +74,12 @@
 #include <vector>
 
 #include "media_engine.h"
+#include "gpu_effects.h"
 
 namespace {
 
 using simpli::AudioBuffer;
+using simpli::CurvePoint;
 using simpli::GradientStop;
 using simpli::MediaEngine;
 using simpli::MediaInfo;
@@ -79,6 +90,13 @@ struct ImportedClip {
     QString path;
     MediaInfo info;
     double start = -1.0;
+};
+
+struct AudioPreparationResult {
+    QByteArray payload;
+    QString error;
+    int bytesPerFrame = 0;
+    int sampleRate = 0;
 };
 
 struct VideoFilter {
@@ -109,6 +127,29 @@ struct VideoFilter {
     double cropBottom = 0.0;
     bool flipHorizontal = true;
     bool flipVertical = false;
+    int tilesX = 3;
+    int tilesY = 3;
+    double shakeX = 10.0;
+    double shakeY = 10.0;
+    bool shakeRotate = false;
+    double shakeZoom = 1.0;
+    double scrollSpeedX = 0.1;
+    double scrollSpeedY = 0.1;
+    double scrollOffsetX = 0.0;
+    double scrollOffsetY = 0.0;
+    bool channelNormalize = false;
+    std::array<std::array<double, 5>, 4> channelRows = {{{{1,0,0,0,0}},{{0,1,0,0,0}},{{0,0,1,0,0}},{{0,0,0,1,0}}}};
+    double labLightness = 1.0;
+    double labA = 0.0;
+    double labB = 0.0;
+    bool invertLuminance = false;
+    double labDesaturate = 0.0;
+    std::array<std::vector<CurvePoint>, 4> curves = [] {
+        std::array<std::vector<CurvePoint>, 4> result;
+        for (auto &curve : result) curve = {{0.0, 0.0}, {1.0, 1.0}};
+        return result;
+    }();
+    bool smoothCurves = true;
 };
 
 struct AudioFilter {
@@ -116,6 +157,11 @@ struct AudioFilter {
     std::vector<double> pitches{0.0};
     int bits = 8;
     int downsample = 1;
+    double vibratoGainDb = 0.0;
+    double vibratoSemitones = 12.0;
+    double vibratoFrequency = 1.0;
+    bool vibratoBlend = false;
+    std::vector<CurvePoint> vibratoPoints = {{0.0, -1.0}, {0.5, 1.0}, {1.0, -1.0}};
 };
 
 struct ExportResult {
@@ -235,6 +281,107 @@ QPushButton *makeButton(const QString &text, bool primary = false)
     auto *button = new QPushButton(text);
     if (primary) button->setObjectName(QStringLiteral("primary"));
     return button;
+}
+
+bool isPhoneBuild()
+{
+#if defined(Q_OS_ANDROID) || defined(Q_OS_IOS)
+    return true;
+#else
+    return false;
+#endif
+}
+
+QFileDialog::Options fileDialogOptions()
+{
+    return isPhoneBuild() ? QFileDialog::Options{} : QFileDialog::Options(QFileDialog::DontUseNativeDialog);
+}
+
+QString prepareMediaPath(const QString &selectedPath, QString *error)
+{
+    if (!isPhoneBuild()) return selectedPath;
+
+    const QUrl selectedUrl(selectedPath);
+    const QString readableSource = selectedUrl.isLocalFile() ? selectedUrl.toLocalFile() : selectedPath;
+    const QString appData = QStandardPaths::writableLocation(QStandardPaths::AppLocalDataLocation);
+    const QString mediaDirectory = QDir(appData).filePath(QStringLiteral("ImportedMedia"));
+    if (appData.isEmpty() || !QDir().mkpath(mediaDirectory)) {
+        if (error) *error = QStringLiteral("Could not create SimpliFX's media storage folder.");
+        return {};
+    }
+
+    const QString absoluteSource = QFileInfo(readableSource).absoluteFilePath();
+    const QString absoluteMediaDirectory = QDir(mediaDirectory).absolutePath() + QDir::separator();
+    if (absoluteSource.startsWith(absoluteMediaDirectory)) return absoluteSource;
+
+    QString displayName = selectedUrl.scheme() == QStringLiteral("content")
+        ? selectedUrl.fileName(QUrl::FullyDecoded) : QFileInfo(readableSource).fileName();
+    displayName = QFileInfo(displayName).fileName();
+    if (displayName.isEmpty()) displayName = QStringLiteral("Imported media");
+    const QByteArray sourceHash = QCryptographicHash::hash(selectedPath.toUtf8(), QCryptographicHash::Sha256).toHex().left(16);
+    const QString stagedPath = QDir(mediaDirectory).filePath(QString::fromLatin1(sourceHash) + QLatin1Char('_') + displayName);
+    if (QFileInfo::exists(stagedPath)) return stagedPath;
+
+    QFile input(readableSource);
+    if (!input.open(QIODevice::ReadOnly)) {
+        if (error) *error = QStringLiteral("Could not read the selected media: %1").arg(input.errorString());
+        return {};
+    }
+    QSaveFile output(stagedPath);
+    if (!output.open(QIODevice::WriteOnly)) {
+        if (error) *error = QStringLiteral("Could not create an app-owned media copy: %1").arg(output.errorString());
+        return {};
+    }
+    while (!input.atEnd()) {
+        const QByteArray block = input.read(1024 * 1024);
+        if (block.isEmpty()) {
+            if (input.error() != QFileDevice::NoError) {
+                if (error) *error = QStringLiteral("Could not read the selected media: %1").arg(input.errorString());
+                output.cancelWriting();
+                return {};
+            }
+            break;
+        }
+        if (output.write(block) != block.size()) {
+            if (error) *error = QStringLiteral("Could not copy the selected media: %1").arg(output.errorString());
+            output.cancelWriting();
+            return {};
+        }
+    }
+    if (!output.commit()) {
+        if (error) *error = QStringLiteral("Could not finish copying the selected media: %1").arg(output.errorString());
+        return {};
+    }
+    return stagedPath;
+}
+
+void resizeDialogForPhone(QDialog &dialog, const QSize &desktopSize)
+{
+    if (!isPhoneBuild()) {
+        dialog.resize(desktopSize);
+        return;
+    }
+    const QRect available = QApplication::primaryScreen()
+        ? QApplication::primaryScreen()->availableGeometry() : QRect(0, 0, 400, 760);
+    dialog.setMinimumSize(0, 0);
+    dialog.resize(available.size());
+}
+
+void addPhoneDialogHeader(QDialog &dialog, QVBoxLayout *layout, const QString &title)
+{
+    if (!isPhoneBuild()) return;
+    auto *header = new QHBoxLayout;
+    auto *heading = new QLabel(title, &dialog);
+    heading->setStyleSheet(QStringLiteral("font-size:18px;font-weight:700;"));
+    header->addWidget(heading);
+    header->addStretch();
+    auto *close = new QPushButton(QStringLiteral("×"), &dialog);
+    close->setAccessibleName(QStringLiteral("Close"));
+    close->setMinimumSize(44, 44);
+    close->setStyleSheet(QStringLiteral("font-size:24px;"));
+    QObject::connect(close, &QPushButton::clicked, &dialog, &QDialog::reject);
+    header->addWidget(close);
+    layout->addLayout(header);
 }
 
 class TimelineWidget final : public QWidget {
@@ -402,6 +549,271 @@ private:
     std::vector<Clip> clips;
 };
 
+class ColorCurveWidget final : public QWidget {
+public:
+    explicit ColorCurveWidget(std::array<std::vector<CurvePoint>, 4> *curves, QWidget *parent = nullptr)
+        : QWidget(parent), curves(curves)
+    {
+        setMinimumSize(isPhoneBuild() ? QSize(280, 230) : QSize(500, 380));
+        setMouseTracking(true);
+    }
+
+    void setChannel(int value) { channel = qBound(0, value, 3); update(); }
+    void setShowAll(bool value) { showAll = value; update(); }
+    void setSmooth(bool value) { smooth = value; update(); }
+
+protected:
+    void paintEvent(QPaintEvent *) override
+    {
+        QPainter painter(this);
+        painter.setRenderHint(QPainter::Antialiasing);
+        painter.fillRect(rect(), QColor(QStringLiteral("#ecebed")));
+        const QRectF graph = graphRect();
+        painter.fillRect(graph, Qt::white);
+        painter.setPen(QColor(QStringLiteral("#d1d0d2")));
+        for (int i = 0; i <= 4; ++i) {
+            const qreal t = i / 4.0;
+            painter.drawLine(QPointF(graph.left() + graph.width() * t, graph.top()), QPointF(graph.left() + graph.width() * t, graph.bottom()));
+            painter.drawLine(QPointF(graph.left(), graph.bottom() - graph.height() * t), QPointF(graph.right(), graph.bottom() - graph.height() * t));
+        }
+        painter.setPen(QColor(QStringLiteral("#8a898b")));
+        painter.drawRect(graph);
+        const std::array<QColor, 4> colors = {QColor(95, 95, 95), QColor(197, 69, 65), QColor(34, 115, 80), QColor(55, 102, 190)};
+        for (int index = 0; index < 4; ++index) {
+            if (!showAll && index != channel) continue;
+            const auto &points = (*curves)[size_t(index)];
+            if (points.size() < 2) continue;
+            QPainterPath path;
+            path.moveTo(toWidget(points.front(), graph));
+            for (size_t i = 0; i + 1 < points.size(); ++i) {
+                const CurvePoint &before = points[i == 0 ? i : i - 1];
+                const CurvePoint &a = points[i];
+                const CurvePoint &b = points[i + 1];
+                const CurvePoint &after = points[std::min(i + 2, points.size() - 1)];
+                if (smooth) {
+                    CurvePoint c1{a.x + (b.x - a.x) / 3.0, a.y + (b.y - before.y) / 6.0};
+                    CurvePoint c2{a.x + 2.0 * (b.x - a.x) / 3.0, b.y - (after.y - a.y) / 6.0};
+                    c1.y = std::clamp(c1.y, 0.0, 1.0);
+                    c2.y = std::clamp(c2.y, 0.0, 1.0);
+                    path.cubicTo(toWidget(c1, graph), toWidget(c2, graph), toWidget(b, graph));
+                } else path.lineTo(toWidget(b, graph));
+            }
+            QPen pen(colors[size_t(index)]);
+            pen.setWidth(index == channel ? 3 : 1);
+            painter.setPen(pen);
+            painter.drawPath(path);
+            if (index == channel) {
+                painter.setPen(QPen(colors[size_t(index)], 1));
+                painter.setBrush(Qt::white);
+                for (const CurvePoint &point : points) painter.drawEllipse(toWidget(point, graph), 4.5, 4.5);
+            }
+        }
+        QLinearGradient gradient(graph.left(), graph.bottom() + 10, graph.right(), graph.bottom() + 10);
+        gradient.setColorAt(0, Qt::black);
+        gradient.setColorAt(1, Qt::white);
+        painter.fillRect(QRectF(graph.left(), graph.bottom() + 10, graph.width(), 17), gradient);
+        painter.setPen(QColor(QStringLiteral("#777579")));
+        painter.drawRect(QRectF(graph.left(), graph.bottom() + 10, graph.width(), 17));
+        painter.drawText(QRectF(graph.left(), graph.bottom() + 30, graph.width(), 18), Qt::AlignCenter,
+            QStringLiteral("Double-click to add or remove a point · Drag points to shape the curve"));
+    }
+
+    void mousePressEvent(QMouseEvent *event) override
+    {
+        if (event->button() != Qt::LeftButton) return;
+        const QRectF graph = graphRect();
+        const auto &points = (*curves)[size_t(channel)];
+        selectedPoint = -1;
+        for (size_t i = 0; i < points.size(); ++i) {
+            if (QLineF(event->position(), toWidget(points[i], graph)).length() < 12.0) { selectedPoint = int(i); break; }
+        }
+    }
+
+    void mouseMoveEvent(QMouseEvent *event) override
+    {
+        if (selectedPoint < 0 || !(event->buttons() & Qt::LeftButton)) return;
+        auto &points = (*curves)[size_t(channel)];
+        const QRectF graph = graphRect();
+        if (selectedPoint >= int(points.size())) return;
+        CurvePoint &point = points[size_t(selectedPoint)];
+        double x = std::clamp((event->position().x() - graph.left()) / graph.width(), 0.0, 1.0);
+        const double y = std::clamp(1.0 - (event->position().y() - graph.top()) / graph.height(), 0.0, 1.0);
+        if (selectedPoint == 0) x = 0.0;
+        else if (selectedPoint == int(points.size()) - 1) x = 1.0;
+        else x = std::clamp(x, points[size_t(selectedPoint - 1)].x + 0.005, points[size_t(selectedPoint + 1)].x - 0.005);
+        point.x = x;
+        point.y = y;
+        update();
+    }
+
+    void mouseReleaseEvent(QMouseEvent *) override { selectedPoint = -1; }
+
+    void mouseDoubleClickEvent(QMouseEvent *event) override
+    {
+        if (event->button() != Qt::LeftButton || !graphRect().contains(event->position())) return;
+        auto &points = (*curves)[size_t(channel)];
+        const QRectF graph = graphRect();
+        int nearest = -1;
+        for (size_t i = 1; i + 1 < points.size(); ++i) {
+            if (QLineF(event->position(), toWidget(points[i], graph)).length() < 13.0) { nearest = int(i); break; }
+        }
+        if (nearest >= 0) points.erase(points.begin() + nearest);
+        else {
+            CurvePoint point{std::clamp((event->position().x() - graph.left()) / graph.width(), 0.0, 1.0),
+                std::clamp(1.0 - (event->position().y() - graph.top()) / graph.height(), 0.0, 1.0)};
+            const auto at = std::lower_bound(points.begin(), points.end(), point.x,
+                [](const CurvePoint &existing, double x) { return existing.x < x; });
+            points.insert(at, point);
+        }
+        update();
+    }
+
+private:
+    QRectF graphRect() const { return QRectF(42, 12, width() - 58, height() - 82); }
+    static QPointF toWidget(const CurvePoint &point, const QRectF &graph)
+    { return QPointF(graph.left() + point.x * graph.width(), graph.bottom() - point.y * graph.height()); }
+
+    std::array<std::vector<CurvePoint>, 4> *curves = nullptr;
+    int channel = 0;
+    int selectedPoint = -1;
+    bool showAll = true;
+    bool smooth = true;
+};
+
+class VibratoGraphWidget final : public QWidget {
+public:
+    explicit VibratoGraphWidget(std::vector<CurvePoint> *points, QWidget *parent = nullptr)
+        : QWidget(parent), points(points)
+    {
+        setMinimumSize(isPhoneBuild() ? QSize(260, 210) : QSize(430, 260));
+        setMouseTracking(true);
+    }
+    void setBlend(bool value) { blend = value; update(); }
+    std::function<void()> changed;
+
+protected:
+    void paintEvent(QPaintEvent *) override
+    {
+        QPainter painter(this);
+        painter.setRenderHint(QPainter::Antialiasing);
+        painter.fillRect(rect(), QColor(QStringLiteral("#ecebed")));
+        const QRectF plot = plotRect();
+        painter.fillRect(plot, Qt::white);
+        painter.setPen(QColor(QStringLiteral("#d8d8d8")));
+        for (int i = 0; i <= 4; ++i) {
+            const double x = plot.left() + plot.width() * i / 4.0;
+            painter.drawLine(QPointF(x, plot.top()), QPointF(x, plot.bottom()));
+        }
+        painter.setPen(QPen(QColor(QStringLiteral("#777777")), 1.4));
+        const double zeroY = plot.top() + plot.height() * 0.5;
+        painter.drawLine(QPointF(plot.left(), zeroY), QPointF(plot.right(), zeroY));
+        painter.drawLine(QPointF(plot.left(), plot.top()), QPointF(plot.left(), plot.bottom()));
+        painter.drawLine(QPointF(plot.right(), plot.top()), QPointF(plot.right(), plot.bottom()));
+        painter.setPen(QColor(QStringLiteral("#205d47")));
+        painter.setBrush(Qt::NoBrush);
+        QPainterPath path;
+        if (!points->empty()) {
+            path.moveTo(toWidget(points->front(), plot));
+            for (size_t i = 0; i + 1 < points->size(); ++i) {
+                const QPointF a = toWidget((*points)[i], plot);
+                const QPointF b = toWidget((*points)[i + 1], plot);
+                for (int step = 1; step <= 20; ++step) {
+                    double t = step / 20.0;
+                    if (blend) t = t * t * (3.0 - 2.0 * t);
+                    path.lineTo(a.x() + (b.x() - a.x()) * t, a.y() + (b.y() - a.y()) * t);
+                }
+            }
+        }
+        painter.drawPath(path);
+        painter.setBrush(Qt::white);
+        painter.setPen(QPen(QColor(QStringLiteral("#244f73")), 2));
+        for (const CurvePoint &point : *points) painter.drawRect(QRectF(toWidget(point, plot) - QPointF(4, 4), QSizeF(8, 8)));
+        painter.setPen(QColor(QStringLiteral("#333333")));
+        painter.drawText(QRectF(plot.left() - 42, plot.top() - 5, 36, 18), Qt::AlignRight, QStringLiteral("+1.0"));
+        painter.drawText(QRectF(plot.left() - 42, zeroY - 9, 36, 18), Qt::AlignRight, QStringLiteral("0"));
+        painter.drawText(QRectF(plot.left() - 42, plot.bottom() - 12, 36, 18), Qt::AlignRight, QStringLiteral("-1.0"));
+        painter.drawText(QRectF(plot.left(), plot.bottom() + 4, plot.width(), 22), Qt::AlignCenter, QStringLiteral("Modulation phase"));
+    }
+
+    void mousePressEvent(QMouseEvent *event) override
+    {
+        if (event->button() != Qt::LeftButton) return;
+        selectedPoint = -1;
+        const QRectF plot = plotRect();
+        for (size_t i = 0; i < points->size(); ++i) {
+            if (QLineF(event->position(), toWidget((*points)[i], plot)).length() < 12.0) { selectedPoint = int(i); break; }
+        }
+        moved = false;
+    }
+
+    void mouseMoveEvent(QMouseEvent *event) override
+    {
+        if (selectedPoint < 0 || !(event->buttons() & Qt::LeftButton) || selectedPoint >= int(points->size())) return;
+        auto &point = (*points)[size_t(selectedPoint)];
+        const QRectF plot = plotRect();
+        double x = std::clamp((event->position().x() - plot.left()) / plot.width(), 0.0, 1.0);
+        const double y = std::clamp(1.0 - 2.0 * (event->position().y() - plot.top()) / plot.height(), -1.0, 1.0);
+        if (selectedPoint == 0) x = 0.0;
+        else if (selectedPoint == int(points->size()) - 1) x = 1.0;
+        else x = std::clamp(x, (*points)[size_t(selectedPoint - 1)].x + 0.005, (*points)[size_t(selectedPoint + 1)].x - 0.005);
+        point.x = x;
+        point.y = y;
+        if (selectedPoint == 0) points->back().y = y;
+        if (selectedPoint == int(points->size()) - 1) points->front().y = y;
+        moved = true;
+        update();
+        if (changed) changed();
+    }
+
+    void mouseReleaseEvent(QMouseEvent *event) override
+    {
+        if (event->button() != Qt::LeftButton) return;
+        if (suppressRelease) { suppressRelease = false; selectedPoint = -1; return; }
+        if (selectedPoint < 0 && !moved && plotRect().contains(event->position())) {
+            const QRectF plot = plotRect();
+            CurvePoint point{std::clamp((event->position().x() - plot.left()) / plot.width(), 0.0, 1.0),
+                std::clamp(1.0 - 2.0 * (event->position().y() - plot.top()) / plot.height(), -1.0, 1.0)};
+            const auto at = std::lower_bound(points->begin(), points->end(), point.x,
+                [](const CurvePoint &existing, double x) { return existing.x < x; });
+            const bool spacedLeft = at == points->begin() || point.x - (at - 1)->x >= 0.005;
+            const bool spacedRight = at == points->end() || at->x - point.x >= 0.005;
+            if (spacedLeft && spacedRight) {
+                points->insert(at, point);
+                update();
+                if (changed) changed();
+            }
+        }
+        selectedPoint = -1;
+    }
+
+    void mouseDoubleClickEvent(QMouseEvent *event) override
+    {
+        if (event->button() != Qt::LeftButton) return;
+        suppressRelease = true;
+        const QRectF plot = plotRect();
+        for (size_t i = 1; i + 1 < points->size(); ++i) {
+            if (QLineF(event->position(), toWidget((*points)[i], plot)).length() < 14.0) {
+                points->erase(points->begin() + std::ptrdiff_t(i));
+                selectedPoint = -1;
+                update();
+                if (changed) changed();
+                return;
+            }
+        }
+    }
+
+private:
+    QRectF plotRect() const { return QRectF(50, 12, width() - 65, height() - 54); }
+    static QPointF toWidget(const CurvePoint &point, const QRectF &plot)
+    { return QPointF(plot.left() + point.x * plot.width(), plot.top() + (1.0 - point.y) * 0.5 * plot.height()); }
+
+    std::vector<CurvePoint> *points = nullptr;
+    int selectedPoint = -1;
+    bool moved = false;
+    bool blend = false;
+    bool suppressRelease = false;
+};
+
 class MainWindow final : public QMainWindow {
 public:
     MainWindow()
@@ -410,8 +822,14 @@ public:
         theme = themeFromName(settings->value(QStringLiteral("appearance/theme"), themes.first().name).toString());
         setWindowTitle(QStringLiteral("SimpliFX"));
         setWindowIcon(QIcon(QStringLiteral(":/icons/icon.png")));
-        resize(1320, 820);
-        setMinimumSize(980, 660);
+        if (isPhoneBuild()) {
+            resize(420, 820);
+            setMinimumSize(320, 480);
+            menuBar()->hide();
+        } else {
+            resize(1320, 820);
+            setMinimumSize(980, 660);
+        }
         setStyleSheet(appStyle(theme));
         undoStack = new QUndoStack(this);
         makeMenus();
@@ -421,8 +839,18 @@ public:
         statusBar()->setStyleSheet(QStringLiteral("QStatusBar{color:#91a097;background:#111714;border-top:1px solid #26312b;padding:4px 8px;}"));
         statusBar()->showMessage(QStringLiteral("Ready · SimpliFX is open source"));
         playbackTimer = new QTimer(this);
-        playbackTimer->setInterval(100);
+        playbackTimer->setInterval(33);
         connect(playbackTimer, &QTimer::timeout, this, [this] { advanceVideoPlayback(); });
+        videoFrameWatcher = new QFutureWatcher<QImage>(this);
+        connect(videoFrameWatcher, &QFutureWatcher<QImage>::finished, this, [this] {
+            if (decodedVideoPath == activeMediaPath && decodedVideoPath == requestedVideoPath
+                && decodedVideoTimestampUs == requestedVideoTimestampUs) {
+                sourceFrame = videoFrameWatcher->result();
+                if (!sourceFrame.isNull()) refreshVideoFrame();
+            }
+            if (decodedVideoPath != requestedVideoPath || decodedVideoTimestampUs != requestedVideoTimestampUs)
+                startVideoFrameDecode();
+        });
     }
 
 protected:
@@ -495,7 +923,8 @@ private:
     {
         home = new QWidget;
         auto *outer = new QVBoxLayout(home);
-        outer->setContentsMargins(64, 28, 64, 32);
+        outer->setContentsMargins(isPhoneBuild() ? 18 : 64, isPhoneBuild() ? 18 : 28,
+            isPhoneBuild() ? 18 : 64, isPhoneBuild() ? 18 : 32);
         outer->setSpacing(0);
 
         auto *top = new QHBoxLayout;
@@ -514,16 +943,18 @@ private:
 
         auto *intro = new QVBoxLayout;
         intro->setSpacing(8);
-        intro->addSpacing(56);
+        intro->addSpacing(isPhoneBuild() ? 24 : 56);
         intro->addWidget(label(QStringLiteral("A little more creative freedom"), QStringLiteral("eyebrow")));
         auto *heading = label(QStringLiteral("Make something\nwith a little FX."));
-        heading->setStyleSheet(QStringLiteral("font-size:42px;font-weight:800;line-height:1.1;letter-spacing:-1.4px;"));
+        heading->setStyleSheet(isPhoneBuild()
+            ? QStringLiteral("font-size:32px;font-weight:800;line-height:1.1;letter-spacing:-1px;")
+            : QStringLiteral("font-size:42px;font-weight:800;line-height:1.1;letter-spacing:-1.4px;"));
         intro->addWidget(heading);
         intro->addWidget(label(QStringLiteral("A simple home for effects, effect compilations, and IHTX projects."), QStringLiteral("muted")));
         outer->addLayout(intro);
-        outer->addSpacing(34);
+        outer->addSpacing(isPhoneBuild() ? 18 : 34);
 
-        auto *cards = new QHBoxLayout;
+        QBoxLayout *cards = isPhoneBuild() ? static_cast<QBoxLayout *>(new QVBoxLayout) : static_cast<QBoxLayout *>(new QHBoxLayout);
         cards->setSpacing(14);
         addHomeCard(cards, QStringLiteral("◉"), QStringLiteral("NEW EFFECT"), QStringLiteral("Build a look with video and audio filters."), QStringLiteral("Start editing  →"), [this] { startProject(QStringLiteral("Effect")); }, true);
         addHomeCard(cards, QStringLiteral("▤"), QStringLiteral("EFFECT COMPILATION"), QStringLiteral("Arrange multiple effects into one sequence."), QStringLiteral("Create compilation  →"), [this] { startProject(QStringLiteral("Effect compilation")); });
@@ -541,7 +972,7 @@ private:
         return home;
     }
 
-    void addHomeCard(QHBoxLayout *cards, const QString &icon, const QString &eyebrow, const QString &description, const QString &actionText, std::function<void()> action, bool prominent = false)
+    void addHomeCard(QBoxLayout *cards, const QString &icon, const QString &eyebrow, const QString &description, const QString &actionText, std::function<void()> action, bool prominent = false)
     {
         auto *card = panel();
         auto *layout = new QVBoxLayout(card);
@@ -601,7 +1032,7 @@ private:
         quint16 schema = 0;
         QString type, name;
         stream >> magic >> schema >> type >> name;
-        if (stream.status() != QDataStream::Ok || magic != 0x53465850 || schema < 1 || schema > 11) return false;
+        if (stream.status() != QDataStream::Ok || magic != 0x53465850 || schema < 1 || schema > 14) return false;
         if (schema >= 2) stream >> clipCount;
         if (clipCount > 10000) return false;
         for (quint32 i = 0; i < clipCount && stream.status() == QDataStream::Ok; ++i) {
@@ -623,6 +1054,7 @@ private:
                 auto filter = std::make_shared<VideoFilter>();
                 stream >> filter->type >> filter->hue >> filter->saturation >> filter->luminance
                     >> filter->blend >> filter->amount >> filter->scaleX >> filter->scaleY >> filter->proportional;
+                if (filter->type == QStringLiteral("Channel blend")) filter->type = QStringLiteral("Channel Blend");
                 if (schema >= 5) stream >> filter->centerX >> filter->centerY;
                 if (schema >= 6) stream >> filter->verticalWaves >> filter->horizontalWaves
                     >> filter->verticalAmplitude >> filter->horizontalAmplitude >> filter->verticalPhase
@@ -637,6 +1069,21 @@ private:
                 if (schema >= 10) stream >> filter->panCropAngle >> filter->cropLeft >> filter->cropRight
                     >> filter->cropTop >> filter->cropBottom >> filter->flipHorizontal >> filter->flipVertical;
                 if (schema == 10) skipDuplicatedSchema10CropFields(stream, *filter);
+                if (schema >= 12) {
+                    stream >> filter->tilesX >> filter->tilesY >> filter->shakeX >> filter->shakeY >> filter->shakeRotate >> filter->shakeZoom
+                        >> filter->scrollSpeedX >> filter->scrollSpeedY >> filter->scrollOffsetX >> filter->scrollOffsetY >> filter->channelNormalize;
+                    for (auto &row : filter->channelRows) for (double &value : row) stream >> value;
+                }
+                if (schema >= 13) {
+                    stream >> filter->labLightness >> filter->labA >> filter->labB >> filter->invertLuminance >> filter->labDesaturate >> filter->smoothCurves;
+                    for (auto &curve : filter->curves) {
+                        quint32 pointCount = 0;
+                        stream >> pointCount;
+                        if (pointCount < 2 || pointCount > 4096) return false;
+                        curve.resize(pointCount);
+                        for (CurvePoint &point : curve) stream >> point.x >> point.y;
+                    }
+                }
                 video->push_back(filter);
             }
         }
@@ -664,6 +1111,19 @@ private:
                     filter->bits = qBound(1, int(bits), 16);
                     filter->downsample = qBound(1, int(downsample), 64);
                 }
+                if (schema >= 14) {
+                    stream >> filter->vibratoGainDb >> filter->vibratoSemitones >> filter->vibratoFrequency >> filter->vibratoBlend;
+                    quint32 pointCount = 0;
+                    stream >> pointCount;
+                    if (pointCount == 0 || pointCount > 4096) return false;
+                    filter->vibratoPoints.resize(pointCount);
+                    double lastX = -1.0;
+                    for (CurvePoint &point : filter->vibratoPoints) {
+                        stream >> point.x >> point.y;
+                        if (point.x < 0.0 || point.x > 1.0 || point.y < -1.0 || point.y > 1.0 || point.x <= lastX) return false;
+                        lastX = point.x;
+                    }
+                }
                 audio->push_back(filter);
             }
         } else if (legacyPitch != 0) {
@@ -679,8 +1139,9 @@ private:
     {
         QDialog dialog(this);
         dialog.setWindowTitle(QStringLiteral("New IHTX"));
-        dialog.resize(520, 310);
+        resizeDialogForPhone(dialog, QSize(520, 310));
         auto *layout = new QVBoxLayout(&dialog);
+        addPhoneDialogHeader(dialog, layout, QStringLiteral("New IHTX"));
         layout->addWidget(label(QStringLiteral("Set up your IHTX export")));
         layout->addWidget(label(QStringLiteral("Choose the source clip, effect and export sequence."), QStringLiteral("muted")));
         QString sourcePath, effectPath;
@@ -714,11 +1175,23 @@ private:
         connect(useVideoLength, &QPushButton::clicked, &dialog, [&] {
             if (sourcePath.isEmpty()) {
                 const QString path = QFileDialog::getOpenFileName(&dialog, QStringLiteral("Choose video source"), QString(),
-                    QStringLiteral("Video files (*);;All files (*)"), nullptr, QFileDialog::DontUseNativeDialog);
+                    QStringLiteral("Video files (*);;All files (*)"), nullptr, fileDialogOptions());
                 if (path.isEmpty()) return;
-                sourcePath = path;
-                sourceLabel->setText(path);
+                QString stageError;
+                sourcePath = prepareMediaPath(path, &stageError);
+                if (sourcePath.isEmpty()) {
+                    QMessageBox::warning(&dialog, QStringLiteral("Could not read source"), stageError);
+                    return;
+                }
+                sourceLabel->setText(QFileInfo(sourcePath).fileName());
             }
+            QString stageError;
+            sourcePath = prepareMediaPath(sourcePath, &stageError);
+            if (sourcePath.isEmpty()) {
+                QMessageBox::warning(&dialog, QStringLiteral("Could not read source"), stageError);
+                return;
+            }
+            sourceLabel->setText(QFileInfo(sourcePath).fileName());
             const MediaInfo info = MediaEngine::inspect(sourcePath);
             const qint64 durationUs = info.videoDurationUs > 0 ? info.videoDurationUs : info.durationUs;
             if (durationUs <= 0) {
@@ -730,12 +1203,16 @@ private:
         });
         connect(sourceButton, &QPushButton::clicked, &dialog, [&] {
             const QString path = QFileDialog::getOpenFileName(&dialog, QStringLiteral("Choose IHTX source"), QString(),
-                QStringLiteral("Media files (*);;All files (*)"), nullptr, QFileDialog::DontUseNativeDialog);
-            if (!path.isEmpty()) { sourcePath = path; sourceLabel->setText(path); }
+                QStringLiteral("Media files (*);;All files (*)"), nullptr, fileDialogOptions());
+            if (path.isEmpty()) return;
+            QString stageError;
+            sourcePath = prepareMediaPath(path, &stageError);
+            if (sourcePath.isEmpty()) QMessageBox::warning(&dialog, QStringLiteral("Could not read source"), stageError);
+            else sourceLabel->setText(QFileInfo(sourcePath).fileName());
         });
         connect(effectButton, &QPushButton::clicked, &dialog, [&] {
             const QString path = QFileDialog::getOpenFileName(&dialog, QStringLiteral("Choose effect file"), QString(),
-                QStringLiteral("SimpliFX effects (*.ef);;All files (*)"), nullptr, QFileDialog::DontUseNativeDialog);
+                QStringLiteral("SimpliFX effects (*.ef);;All files (*)"), nullptr, fileDialogOptions());
             if (!path.isEmpty()) { effectPath = path; effectLabel->setText(path); }
         });
         auto *actions = new QHBoxLayout;
@@ -772,8 +1249,9 @@ private:
     {
         QDialog dialog(this);
         dialog.setWindowTitle(QStringLiteral("Update IHTX source"));
-        dialog.resize(480, 210);
+        resizeDialogForPhone(dialog, QSize(480, 210));
         auto *layout = new QVBoxLayout(&dialog);
+        addPhoneDialogHeader(dialog, layout, QStringLiteral("Update IHTX source"));
         layout->addWidget(label(QStringLiteral("Replace the source for this IHTX")));
         QString sourcePath = initialSource;
         auto *sourceLabel = label(sourcePath.isEmpty() ? QStringLiteral("No source selected") : sourcePath, QStringLiteral("muted"));
@@ -782,8 +1260,12 @@ private:
         layout->addWidget(sourceLabel);
         connect(sourceButton, &QPushButton::clicked, &dialog, [&] {
             const QString path = QFileDialog::getOpenFileName(&dialog, QStringLiteral("Choose replacement source"), QString(),
-                QStringLiteral("Media files (*);;All files (*)"), nullptr, QFileDialog::DontUseNativeDialog);
-            if (!path.isEmpty()) { sourcePath = path; sourceLabel->setText(path); }
+                QStringLiteral("Media files (*);;All files (*)"), nullptr, fileDialogOptions());
+            if (path.isEmpty()) return;
+            QString stageError;
+            sourcePath = prepareMediaPath(path, &stageError);
+            if (sourcePath.isEmpty()) QMessageBox::warning(&dialog, QStringLiteral("Could not read source"), stageError);
+            else sourceLabel->setText(QFileInfo(sourcePath).fileName());
         });
         auto *actions = new QHBoxLayout;
         auto *view = makeButton(QStringLiteral("View in editor"));
@@ -804,8 +1286,9 @@ private:
     {
         QDialog dialog(this);
         dialog.setWindowTitle(QStringLiteral("Effect compilation"));
-        dialog.resize(620, 440);
+        resizeDialogForPhone(dialog, QSize(620, 440));
         auto *layout = new QVBoxLayout(&dialog);
+        addPhoneDialogHeader(dialog, layout, QStringLiteral("Effect compilation"));
         layout->addWidget(label(QStringLiteral("Arrange effect projects in render order")));
         auto *list = new QListWidget(&dialog);
         QStringList paths = initialEffects;
@@ -826,7 +1309,7 @@ private:
         layout->addWidget(sourceLabel);
         connect(add, &QPushButton::clicked, &dialog, [&] {
             const QStringList files = QFileDialog::getOpenFileNames(&dialog, QStringLiteral("Add effect projects"), QString(),
-                QStringLiteral("SimpliFX effect projects (*.ef *.efcomp);;All files (*)"), nullptr, QFileDialog::DontUseNativeDialog);
+                QStringLiteral("SimpliFX effect projects (*.ef *.efcomp);;All files (*)"), nullptr, fileDialogOptions());
             for (const QString &path : files) { paths << path; list->addItem(path); }
         });
         connect(remove, &QPushButton::clicked, &dialog, [&] {
@@ -847,8 +1330,12 @@ private:
         connect(down, &QPushButton::clicked, &dialog, [&] { moveSelected(1); });
         connect(source, &QPushButton::clicked, &dialog, [&] {
             const QString path = QFileDialog::getOpenFileName(&dialog, QStringLiteral("Choose compilation source"), QString(),
-                QStringLiteral("Media files (*);;All files (*)"), nullptr, QFileDialog::DontUseNativeDialog);
-            if (!path.isEmpty()) { sourcePath = path; sourceLabel->setText(path); }
+                QStringLiteral("Media files (*);;All files (*)"), nullptr, fileDialogOptions());
+            if (path.isEmpty()) return;
+            QString stageError;
+            sourcePath = prepareMediaPath(path, &stageError);
+            if (sourcePath.isEmpty()) QMessageBox::warning(&dialog, QStringLiteral("Could not read source"), stageError);
+            else sourceLabel->setText(QFileInfo(sourcePath).fileName());
         });
         auto *actions = new QHBoxLayout;
         auto *save = makeButton(QStringLiteral("Save compilation"));
@@ -881,7 +1368,7 @@ private:
         }
         if (selectedAction == QStringLiteral("save")) {
             const QString path = QFileDialog::getSaveFileName(this, QStringLiteral("Save effect compilation"), QStringLiteral("Untitled Compilation.efcomp"),
-                QStringLiteral("Effect compilations (*.efcomp);;All files (*)"), nullptr, QFileDialog::DontUseNativeDialog);
+                QStringLiteral("Effect compilations (*.efcomp);;All files (*)"), nullptr, fileDialogOptions());
             if (path.isEmpty()) return;
             prepareEffectProject(QStringLiteral("Effect compilation"), sourcePath, paths, std::move(loadedVideo), std::move(loadedAudio), false);
             projectFilePath = path;
@@ -896,9 +1383,18 @@ private:
     void prepareEffectProject(const QString &type, const QString &sourcePath, const QStringList &effectPaths,
         std::vector<std::shared_ptr<VideoFilter>> video, std::vector<std::shared_ptr<AudioFilter>> audio, bool doExport)
     {
-        const MediaInfo info = MediaEngine::inspect(sourcePath);
+        QString stageError;
+        const QString usableSourcePath = prepareMediaPath(sourcePath, &stageError);
+        if (usableSourcePath.isEmpty()) {
+            QMessageBox::warning(this, QStringLiteral("Could not read source"), stageError.isEmpty()
+                ? QStringLiteral("Could not open the selected source media.") : stageError);
+            return;
+        }
+        const MediaInfo info = MediaEngine::inspect(usableSourcePath);
         if (!info.hasVideo && !info.hasAudio) {
-            QMessageBox::warning(this, QStringLiteral("Invalid source"), QStringLiteral("The selected source has no readable audio or video."));
+            QMessageBox::warning(this, QStringLiteral("Invalid source"),
+                QStringLiteral("FFmpeg could not find an audio or video stream in the copied source:\n%1\n\nTry importing the file through the Media bin first.")
+                    .arg(QFileInfo(usableSourcePath).fileName()));
             return;
         }
         if (type == QStringLiteral("Effect compilation") && !effectPaths.isEmpty()) {
@@ -913,14 +1409,14 @@ private:
         projectName = type == QStringLiteral("IHTX") ? QStringLiteral("Untitled IHTX") : QStringLiteral("Untitled Compilation");
         projectFilePath.clear();
         compilationEffectPaths = type == QStringLiteral("Effect compilation") ? effectPaths : QStringList{};
-        importedClips = {{sourcePath, info, 0.0}};
+        importedClips = {{usableSourcePath, info, 0.0}};
         filters = std::move(video);
         audioFilters = std::move(audio);
         dirty = true;
         undoStack->clear();
         buildEditor();
         stack->setCurrentWidget(editor);
-        selectMedia(sourcePath);
+        selectMedia(usableSourcePath);
         if (doExport) exportVideo();
     }
 
@@ -933,9 +1429,13 @@ private:
             delete editor;
         }
         editor = new QWidget;
+        if (isPhoneBuild()) {
+            editor->setStyleSheet(QStringLiteral("QPushButton{min-height:40px;padding:6px 10px;} QComboBox,QSpinBox,QDoubleSpinBox{min-height:36px;} QCheckBox{min-height:36px;}"));
+        }
         auto *root = new QVBoxLayout(editor);
-        root->setContentsMargins(14, 12, 14, 12);
-        root->setSpacing(10);
+        root->setContentsMargins(isPhoneBuild() ? 6 : 14, isPhoneBuild() ? 6 : 12,
+            isPhoneBuild() ? 6 : 14, isPhoneBuild() ? 6 : 12);
+        root->setSpacing(isPhoneBuild() ? 6 : 10);
 
         auto *toolbar = new QHBoxLayout;
         auto *back = makeButton(QStringLiteral("←  Home"));
@@ -951,7 +1451,6 @@ private:
             }
         });
         toolbar->addWidget(back);
-        toolbar->addWidget(label(QStringLiteral("/"), QStringLiteral("muted")));
         projectTitle = label(projectName);
         projectTitle->setStyleSheet(QStringLiteral("font-weight:700;"));
         projectTitle->setContextMenuPolicy(Qt::CustomContextMenu);
@@ -969,18 +1468,49 @@ private:
             }
         });
         toolbar->addWidget(projectTitle);
-        toolbar->addWidget(label(QStringLiteral("·  %1").arg(projectType), QStringLiteral("muted")));
+        if (!isPhoneBuild()) {
+            toolbar->addWidget(label(QStringLiteral("·  %1").arg(projectType), QStringLiteral("muted")));
+        }
         toolbar->addStretch();
+        if (isPhoneBuild()) {
+            auto *menuButton = makeButton(QStringLiteral("⋯"));
+            menuButton->setMinimumSize(48, 44);
+            connect(menuButton, &QPushButton::clicked, this, [this, menuButton] {
+                QMenu menu(menuButton);
+                menu.addAction(QStringLiteral("Import media"), this, [this] { importMedia(); });
+                menu.addAction(QStringLiteral("Save project"), this, [this] { saveProject(); });
+                menu.addAction(QStringLiteral("Export video"), this, [this] { exportVideo(); });
+                menu.addSeparator();
+                menu.addAction(QStringLiteral("Settings"), this, [this] { showSettings(); });
+                menu.addAction(QStringLiteral("Home"), this, [this] {
+                    if (!exporting && maybeSave()) stack->setCurrentWidget(home);
+                });
+                menu.exec(menuButton->mapToGlobal(QPoint(0, menuButton->height())));
+            });
+            toolbar->addWidget(menuButton);
+        }
         auto *save = makeButton(QStringLiteral("Save project"));
         connect(save, &QPushButton::clicked, this, [this] { saveProject(); });
-        toolbar->addWidget(save);
+        if (!isPhoneBuild()) toolbar->addWidget(save);
         exportButton = makeButton(QStringLiteral("Export video"), true);
         connect(exportButton, &QPushButton::clicked, this, [this] { exportVideo(); });
-        toolbar->addWidget(exportButton);
+        if (!isPhoneBuild()) toolbar->addWidget(exportButton);
+        if (isPhoneBuild()) {
+            for (QPushButton *button : {back, save, exportButton}) button->setMinimumHeight(44);
+        }
         root->addLayout(toolbar);
+        if (isPhoneBuild()) {
+            auto *quickActions = new QHBoxLayout;
+            save->setText(QStringLiteral("Save effect"));
+            save->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Preferred);
+            exportButton->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Preferred);
+            quickActions->addWidget(save, 1);
+            quickActions->addWidget(exportButton, 1);
+            root->addLayout(quickActions);
+        }
 
         auto *bin = panel();
-        bin->setMinimumWidth(190);
+        if (!isPhoneBuild()) bin->setMinimumWidth(190);
         auto *binLayout = new QVBoxLayout(bin);
         binLayout->setContentsMargins(13, 13, 13, 13);
         binLayout->addWidget(label(QStringLiteral("MEDIA"), QStringLiteral("eyebrow")));
@@ -1006,10 +1536,10 @@ private:
         auto *addMedia = makeButton(QStringLiteral("＋  Add media"));
         connect(addMedia, &QPushButton::clicked, this, [this] { importMedia(); });
         binLayout->addWidget(addMedia);
-        mediaDock = createDock(QStringLiteral("Media bin"), QStringLiteral("mediaDock"), bin, Qt::LeftDockWidgetArea);
+        if (!isPhoneBuild()) mediaDock = createDock(QStringLiteral("Media bin"), QStringLiteral("mediaDock"), bin, Qt::LeftDockWidgetArea);
 
         auto *canvas = panel(QStringLiteral("softPanel"));
-        canvas->setMinimumHeight(285);
+        canvas->setMinimumHeight(isPhoneBuild() ? 190 : 285);
         auto *canvasLayout = new QVBoxLayout(canvas);
         canvasLayout->setContentsMargins(18, 16, 18, 16);
         auto *canvasHeader = new QHBoxLayout;
@@ -1021,7 +1551,7 @@ private:
         canvasHeader->addWidget(playVideoButton);
         scrubber = new QSlider(Qt::Horizontal);
         scrubber->setRange(0, 10000);
-        scrubber->setMinimumWidth(110);
+        if (!isPhoneBuild()) scrubber->setMinimumWidth(110);
         connect(scrubber, &QSlider::valueChanged, this, [this](int value) {
             if (activeMediaPath.isEmpty()) return;
             const MediaInfo info = MediaEngine::inspect(activeMediaPath);
@@ -1039,14 +1569,13 @@ private:
         canvasLayout->addStretch();
         videoCanvas = label(QStringLiteral("◈\n\nImport a video to decode its first frame"), QStringLiteral("muted"));
         videoCanvas->setAlignment(Qt::AlignCenter);
-        videoCanvas->setMinimumSize(360, 210);
+        videoCanvas->setMinimumSize(isPhoneBuild() ? QSize(280, 150) : QSize(360, 210));
         videoCanvas->setStyleSheet(QStringLiteral("font-size:15px;background:#0d120f;border:1px solid #27312c;border-radius:8px;color:#87968d;"));
         canvasLayout->addWidget(videoCanvas, 1);
         canvasLayout->addStretch();
-        root->addWidget(canvas, 1);
 
         auto *inspector = panel();
-        inspector->setMinimumWidth(220);
+        if (!isPhoneBuild()) inspector->setMinimumWidth(220);
         inspector->setSizePolicy(QSizePolicy::Preferred, QSizePolicy::Expanding);
         auto *inspectorLayout = new QVBoxLayout(inspector);
         inspectorLayout->setContentsMargins(13, 13, 13, 13);
@@ -1060,6 +1589,7 @@ private:
         filterScroll->setFrameShape(QFrame::NoFrame);
         filterScroll->setMinimumHeight(0);
         filterScroll->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Expanding);
+        if (isPhoneBuild()) QScroller::grabGesture(filterScroll->viewport(), QScroller::TouchGesture);
         auto *filterContainer = new QWidget;
         effectList = new QVBoxLayout(filterContainer);
         effectList->setContentsMargins(0, 4, 2, 4);
@@ -1070,7 +1600,7 @@ private:
         auto *note = label(QStringLiteral("Filters are applied in order. Drag to rearrange."), QStringLiteral("muted"));
         note->setWordWrap(true);
         inspectorLayout->addWidget(note);
-        effectsDock = createDock(QStringLiteral("Video effects"), QStringLiteral("effectsDock"), inspector, Qt::RightDockWidgetArea);
+        if (!isPhoneBuild()) effectsDock = createDock(QStringLiteral("Video effects"), QStringLiteral("effectsDock"), inspector, Qt::RightDockWidgetArea);
 
         auto *lower = panel();
         auto *lowerLayout = new QVBoxLayout(lower);
@@ -1097,9 +1627,9 @@ private:
         timelineScroll->setFrameShape(QFrame::NoFrame);
         timelineScroll->setHorizontalScrollBarPolicy(Qt::ScrollBarAsNeeded);
         timelineScroll->setVerticalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+        if (isPhoneBuild()) QScroller::grabGesture(timelineScroll->viewport(), QScroller::TouchGesture);
         timelineScroll->setWidget(timeline);
         lowerLayout->addWidget(timelineScroll);
-        timelineDock = createDock(QStringLiteral("Timeline"), QStringLiteral("timelineDock"), lower, Qt::BottomDockWidgetArea);
 
         auto *audioPanel = panel();
         auto *audioLayout = new QVBoxLayout(audioPanel);
@@ -1136,6 +1666,7 @@ private:
         audioScroll->setWidgetResizable(true);
         audioScroll->setFrameShape(QFrame::NoFrame);
         audioScroll->setMinimumHeight(0);
+        if (isPhoneBuild()) QScroller::grabGesture(audioScroll->viewport(), QScroller::TouchGesture);
         auto *audioContainer = new QWidget;
         audioEffectList = new QVBoxLayout(audioContainer);
         audioEffectList->setContentsMargins(0, 2, 2, 2);
@@ -1146,16 +1677,31 @@ private:
         audioPlayButton = makeButton(QStringLiteral("▶  Play processed audio"));
         connect(audioPlayButton, &QPushButton::clicked, this, [this] { playProcessedAudio(); });
         audioLayout->addWidget(audioPlayButton);
-        audioDock = createDock(QStringLiteral("Audio effects"), QStringLiteral("audioDock"), audioPanel, Qt::RightDockWidgetArea);
+        if (!isPhoneBuild()) audioDock = createDock(QStringLiteral("Audio effects"), QStringLiteral("audioDock"), audioPanel, Qt::RightDockWidgetArea);
         stack->addWidget(editor);
         stack->setCurrentWidget(editor);
-        splitDockWidget(effectsDock, audioDock, Qt::Vertical);
-        resizeDocks({mediaDock, effectsDock}, {230, 330}, Qt::Horizontal);
-        resizeDocks({effectsDock, audioDock}, {430, 240}, Qt::Vertical);
-        resizeDocks({timelineDock}, {210}, Qt::Vertical);
-        const QByteArray savedLayout = settings->value(QStringLiteral("layout/docks")).toByteArray();
-        if (!savedLayout.isEmpty()) restoreState(savedLayout, 2);
-        showEditorDocks();
+        if (isPhoneBuild()) {
+            auto *tabs = new QTabWidget;
+            tabs->setDocumentMode(true);
+            tabs->setMovable(false);
+            tabs->addTab(canvas, QStringLiteral("Preview"));
+            tabs->addTab(bin, QStringLiteral("Media"));
+            tabs->addTab(inspector, QStringLiteral("Video FX"));
+            tabs->addTab(lower, QStringLiteral("Timeline"));
+            tabs->addTab(audioPanel, QStringLiteral("Audio"));
+            tabs->setStyleSheet(QStringLiteral("QTabBar::tab{min-height:38px;padding:5px 8px;} QSlider::groove:horizontal{min-height:7px;} QSlider::handle:horizontal{width:22px;height:22px;margin:-8px 0;}"));
+            root->addWidget(tabs, 1);
+        } else {
+            root->addWidget(canvas, 1);
+            timelineDock = createDock(QStringLiteral("Timeline"), QStringLiteral("timelineDock"), lower, Qt::BottomDockWidgetArea);
+            splitDockWidget(effectsDock, audioDock, Qt::Vertical);
+            resizeDocks({mediaDock, effectsDock}, {230, 330}, Qt::Horizontal);
+            resizeDocks({effectsDock, audioDock}, {430, 240}, Qt::Vertical);
+            resizeDocks({timelineDock}, {210}, Qt::Vertical);
+            const QByteArray savedLayout = settings->value(QStringLiteral("layout/docks")).toByteArray();
+            if (!savedLayout.isEmpty()) restoreState(savedLayout, 2);
+            showEditorDocks();
+        }
     }
 
     QDockWidget *createDock(const QString &title, const QString &objectName, QWidget *content, Qt::DockWidgetArea area)
@@ -1212,8 +1758,16 @@ private:
 
     void importMedia()
     {
-        const QStringList files = QFileDialog::getOpenFileNames(this, QStringLiteral("Import media"), QString(),
-            QStringLiteral("Media files (*);;All files (*)"), nullptr, QFileDialog::DontUseNativeDialog);
+        QStringList files;
+        if (isPhoneBuild()) {
+            const QList<QUrl> urls = QFileDialog::getOpenFileUrls(this, QStringLiteral("Import media"), QUrl(),
+                QStringLiteral("Media files (*);;All files (*)"), nullptr, fileDialogOptions());
+            for (const QUrl &url : urls)
+                files << (url.isLocalFile() ? url.toLocalFile() : url.toString(QUrl::FullyEncoded));
+        } else {
+            files = QFileDialog::getOpenFileNames(this, QStringLiteral("Import media"), QString(),
+                QStringLiteral("Media files (*);;All files (*)"), nullptr, fileDialogOptions());
+        }
         if (files.isEmpty()) return;
         importMediaFiles(files);
     }
@@ -1228,12 +1782,18 @@ private:
         }
         int importedCount = 0;
         QStringList rejected;
-        for (const QString &path : files) {
+        for (const QString &selectedPath : files) {
+            QString copyError;
+            const QString path = prepareMediaPath(selectedPath, &copyError);
+            if (path.isEmpty()) {
+                rejected << QStringLiteral("%1: %2").arg(QFileInfo(selectedPath).fileName(), copyError);
+                continue;
+            }
             const auto duplicate = std::find_if(importedClips.cbegin(), importedClips.cend(), [&path](const ImportedClip &clip) { return clip.path == path; });
             if (duplicate != importedClips.cend()) continue;
             const MediaInfo info = MediaEngine::inspect(path);
             if (!info.hasVideo && !info.hasAudio) {
-                rejected << QFileInfo(path).fileName();
+                rejected << QStringLiteral("%1: FFmpeg found no audio or video stream").arg(QFileInfo(path).fileName());
                 continue;
             }
             ImportedClip clip{path, info};
@@ -1255,7 +1815,7 @@ private:
         stack->setCurrentWidget(editor);
         if (!rejected.isEmpty()) {
             QMessageBox::warning(this, QStringLiteral("Some files could not be imported"),
-                QStringLiteral("FFmpeg found no audio or video stream in:\n%1").arg(rejected.join(QStringLiteral("\n"))));
+                rejected.join(QStringLiteral("\n")));
         }
         statusBar()->showMessage(importedCount > 0
             ? QStringLiteral("Imported %1 file(s) to the timeline").arg(importedCount)
@@ -1285,19 +1845,17 @@ private:
     {
         if ((!playbackTimer || !playbackTimer->isActive()) && audioSink && audioSink->state() == QAudio::ActiveState) audioSink->stop();
         if (audioPlayButton && (!playbackTimer || !playbackTimer->isActive())) audioPlayButton->setText(QStringLiteral("▶  Play processed audio"));
+        const bool mediaChanged = activeMediaPath != path;
+        if (mediaChanged) {
+            activeMediaInfo = MediaEngine::inspect(path);
+            if (audioPreparing) { ++audioPreparationRequestId; audioPreparing = false; }
+        }
         activeMediaPath = path;
         currentTimeUs = std::max<qint64>(0, timestampUs);
         if (timeline) timeline->setSelectedPath(path);
-        const MediaInfo info = MediaEngine::inspect(path);
+        const MediaInfo &info = activeMediaInfo;
         if (info.hasVideo) {
-            sourceFrame = MediaEngine::decodeVideoFrame(path, qRound64(currentTimeUs * videoPlaybackRate()));
-            if (!sourceFrame.isNull()) {
-                refreshVideoFrame();
-            } else {
-                sourceFrame = {};
-                videoCanvas->setPixmap(QPixmap());
-                videoCanvas->setText(QStringLiteral("Could not decode a video frame"));
-            }
+            requestVideoFrame(path, qRound64(currentTimeUs * videoPlaybackRate()));
         } else {
             sourceFrame = {};
             videoCanvas->setPixmap(QPixmap());
@@ -1309,7 +1867,7 @@ private:
             scrubber->setValue(timelineDuration > 0 ? qBound(0, qRound64(currentTimeUs * 10000.0 / timelineDuration), 10000) : 0);
         }
         if (timeLabel) timeLabel->setText(formatTime(currentTimeUs));
-        statusBar()->showMessage(QStringLiteral("Loaded source · %1 · %2").arg(QFileInfo(path).fileName(), formatMediaInfo(info)));
+        if (mediaChanged) statusBar()->showMessage(QStringLiteral("Loaded source · %1 · %2").arg(QFileInfo(path).fileName(), formatMediaInfo(info)));
     }
 
     QString formatTime(qint64 timeUs) const
@@ -1326,6 +1884,7 @@ private:
             playbackTimer->stop();
             playVideoButton->setText(QStringLiteral("▶"));
             if (audioSink && audioSink->state() == QAudio::ActiveState) audioSink->stop();
+            if (audioPreparing) { ++audioPreparationRequestId; audioPreparing = false; }
         } else {
             playbackTimer->start();
             playVideoButton->setText(QStringLiteral("❚❚"));
@@ -1336,20 +1895,45 @@ private:
     void advanceVideoPlayback()
     {
         if (activeMediaPath.isEmpty()) { playbackTimer->stop(); return; }
-        const MediaInfo info = MediaEngine::inspect(activeMediaPath);
-        currentTimeUs += 100000;
-        if (info.durationUs > 0 && currentTimeUs >= qRound64(info.durationUs / videoPlaybackRate())) {
-            currentTimeUs = qRound64(info.durationUs / videoPlaybackRate());
+        currentTimeUs += 33333;
+        if (activeMediaInfo.durationUs > 0 && currentTimeUs >= qRound64(activeMediaInfo.durationUs / videoPlaybackRate())) {
+            currentTimeUs = qRound64(activeMediaInfo.durationUs / videoPlaybackRate());
             playbackTimer->stop();
             playVideoButton->setText(QStringLiteral("▶"));
         }
         selectMediaAt(activeMediaPath, currentTimeUs);
     }
 
+    void requestVideoFrame(const QString &path, qint64 timestampUs)
+    {
+        requestedVideoPath = path;
+        requestedVideoTimestampUs = timestampUs;
+        if (!videoFrameWatcher->isRunning()) startVideoFrameDecode();
+    }
+
+    void startVideoFrameDecode()
+    {
+        if (requestedVideoPath.isEmpty() || videoFrameWatcher->isRunning()) return;
+        decodedVideoPath = requestedVideoPath;
+        decodedVideoTimestampUs = requestedVideoTimestampUs;
+        const QString path = decodedVideoPath;
+        const qint64 timestampUs = decodedVideoTimestampUs;
+        videoFrameWatcher->setFuture(QtConcurrent::run([path, timestampUs] {
+            return MediaEngine::decodeVideoFrame(path, timestampUs);
+        }));
+    }
+
     void playProcessedAudio()
     {
         if (activeMediaPath.isEmpty()) {
             QMessageBox::information(this, QStringLiteral("No source selected"), QStringLiteral("Import and select a media file first."));
+            return;
+        }
+        if (audioPreparing) {
+            ++audioPreparationRequestId;
+            audioPreparing = false;
+            audioPlayButton->setText(QStringLiteral("▶  Play processed audio"));
+            statusBar()->showMessage(QStringLiteral("Audio preparation cancelled"));
             return;
         }
         if (audioSink && audioSink->state() == QAudio::ActiveState) {
@@ -1363,25 +1947,6 @@ private:
             QMessageBox::warning(this, QStringLiteral("No audio output"), QStringLiteral("Connect or enable an audio output device, then try again."));
             return;
         }
-        statusBar()->showMessage(QStringLiteral("Decoding and processing audio with FFmpeg and Signalsmith Stretch…"));
-        QApplication::setOverrideCursor(Qt::WaitCursor);
-        QString error;
-        const AudioBuffer audio = processAudio(activeMediaPath, &error);
-        QApplication::restoreOverrideCursor();
-        if (!error.isEmpty() || audio.frameCount() == 0) {
-            QMessageBox::warning(this, QStringLiteral("Audio processing failed"), error);
-            statusBar()->showMessage(QStringLiteral("Audio processing failed"));
-            return;
-        }
-        const qint64 startFrame = std::clamp<qint64>(qRound64(currentTimeUs * videoPlaybackRate() / 1000000.0
-            / (speedControl->value() / 100.0) * audio.sampleRate), 0, audio.frameCount());
-        if (startFrame >= audio.frameCount()) {
-            statusBar()->showMessage(QStringLiteral("Audio is already at the end of this source"));
-            return;
-        }
-        AudioBuffer playable = audio;
-        playable.interleaved.erase(playable.interleaved.begin(), playable.interleaved.begin() + startFrame * 2);
-
         const QAudioFormat format = device.preferredFormat();
         const int outputRate = format.sampleRate();
         const int outputChannels = format.channelCount();
@@ -1390,56 +1955,91 @@ private:
             QMessageBox::warning(this, QStringLiteral("Unsupported audio output"), QStringLiteral("The selected output device has no usable PCM format."));
             return;
         }
-        const qint64 outputFrames = std::max<qint64>(1, qRound64(playable.frameCount() * double(outputRate) / playable.sampleRate));
-        QByteArray payload(static_cast<qsizetype>(outputFrames * outputChannels * sampleBytes), Qt::Uninitialized);
-        for (qint64 frame = 0; frame < outputFrames; ++frame) {
-            const double position = frame * double(playable.sampleRate) / outputRate;
-            const qint64 first = std::min<qint64>(playable.frameCount() - 1, static_cast<qint64>(position));
-            const qint64 second = std::min<qint64>(playable.frameCount() - 1, first + 1);
-            const double fraction = position - first;
-            const float left = static_cast<float>(playable.interleaved[size_t(first) * 2] * (1 - fraction) + playable.interleaved[size_t(second) * 2] * fraction);
-            const float right = static_cast<float>(playable.interleaved[size_t(first) * 2 + 1] * (1 - fraction) + playable.interleaved[size_t(second) * 2 + 1] * fraction);
-            for (int channel = 0; channel < outputChannels; ++channel) {
-                float sample = channel == 0 ? left : (channel == 1 ? right : 0.0f);
-                const qsizetype offset = static_cast<qsizetype>((frame * outputChannels + channel) * sampleBytes);
-                switch (format.sampleFormat()) {
-                case QAudioFormat::UInt8:
-                    payload[offset] = static_cast<char>(qBound(0, qRound(sample * 127.0f + 128.0f), 255));
-                    break;
-                case QAudioFormat::Int16:
-                    reinterpret_cast<qint16 *>(payload.data() + offset)[0] = static_cast<qint16>(qBound(-32768, qRound(sample * 32767.0f), 32767));
-                    break;
-                case QAudioFormat::Int32:
-                    reinterpret_cast<qint32 *>(payload.data() + offset)[0] = static_cast<qint32>(std::clamp<double>(sample * 2147483647.0, -2147483648.0, 2147483647.0));
-                    break;
-                case QAudioFormat::Float:
-                    reinterpret_cast<float *>(payload.data() + offset)[0] = sample;
-                    break;
-                case QAudioFormat::Unknown:
-                case QAudioFormat::NSampleFormats:
-                    break;
+        const QString path = activeMediaPath;
+        const std::vector<double> shifts = audioPitchShifts();
+        const std::vector<simpli::AudioEffect> effects = audioEffects();
+        const double speed = speedControl->value() / 100.0;
+        const quint64 requestId = ++audioPreparationRequestId;
+        audioPreparing = true;
+        audioPlayButton->setText(QStringLiteral("◌ Preparing audio…"));
+        statusBar()->showMessage(QStringLiteral("Preparing processed audio in the background…"));
+        auto *watcher = new QFutureWatcher<AudioPreparationResult>(this);
+        connect(watcher, &QFutureWatcher<AudioPreparationResult>::finished, this, [this, watcher, requestId, device, format, shifts, speed] {
+            const AudioPreparationResult prepared = watcher->result();
+            watcher->deleteLater();
+            if (requestId != audioPreparationRequestId) return;
+            audioPreparing = false;
+            if (!prepared.error.isEmpty() || prepared.payload.isEmpty()) {
+                audioPlayButton->setText(QStringLiteral("▶  Play processed audio"));
+                QMessageBox::warning(this, QStringLiteral("Audio processing failed"), prepared.error);
+                statusBar()->showMessage(QStringLiteral("Audio processing failed"));
+                return;
+            }
+            if (audioSink) { audioSink->stop(); delete audioSink; }
+            if (audioBuffer) { audioBuffer->close(); delete audioBuffer; }
+            audioBuffer = new QBuffer(this);
+            audioBuffer->setData(prepared.payload);
+            audioBuffer->open(QIODevice::ReadOnly);
+            const qint64 frameCount = prepared.bytesPerFrame > 0 ? prepared.payload.size() / prepared.bytesPerFrame : 0;
+            const double audioRate = videoPlaybackRate() / speed;
+            const qint64 startFrame = std::clamp<qint64>(qRound64(currentTimeUs / 1000000.0 * audioRate * prepared.sampleRate), 0, frameCount);
+            if (startFrame >= frameCount || !audioBuffer->seek(startFrame * prepared.bytesPerFrame)) {
+                audioPlayButton->setText(QStringLiteral("▶  Play processed audio"));
+                statusBar()->showMessage(QStringLiteral("Audio is already at the end of this source"));
+                return;
+            }
+            audioSink = new QAudioSink(device, format, this);
+            connect(audioSink, &QAudioSink::stateChanged, this, [this](QAudio::State state) {
+                if (state == QAudio::IdleState || state == QAudio::StoppedState) audioPlayButton->setText(QStringLiteral("▶  Play processed audio"));
+            });
+            audioSink->start(audioBuffer);
+            audioPlayButton->setText(QStringLiteral("■  Stop audio"));
+            statusBar()->showMessage(QStringLiteral("Playing processed audio · %1× · %2 pitch layer(s)")
+                .arg(speed, 0, 'f', 2).arg(shifts.size()));
+        });
+        watcher->setFuture(QtConcurrent::run([path, shifts, effects, speed, format, outputRate, outputChannels, sampleBytes] {
+            AudioPreparationResult prepared;
+            prepared.sampleRate = outputRate;
+            prepared.bytesPerFrame = outputChannels * sampleBytes;
+            if (shifts.empty()) { prepared.error = QStringLiteral("No pitch layers are available."); return prepared; }
+            AudioBuffer mixed;
+            mixed.sampleRate = 48000;
+            mixed.channels = 2;
+            for (double shift : shifts) {
+                QString error;
+                AudioBuffer layer = MediaEngine::decodeAudioAndStretch(path, shift, speed, &error);
+                if (!error.isEmpty() || layer.frameCount() == 0) {
+                    prepared.error = error.isEmpty() ? QStringLiteral("The audio stream is empty.") : error;
+                    return prepared;
+                }
+                if (mixed.frameCount() < layer.frameCount()) mixed.interleaved.resize(size_t(layer.frameCount()) * 2, 0.0f);
+                for (size_t i = 0; i < layer.interleaved.size(); ++i) mixed.interleaved[i] += layer.interleaved[i] / float(shifts.size());
+            }
+            mixed = MediaEngine::applyAudioEffects(std::move(mixed), effects);
+            const qint64 outputFrames = std::max<qint64>(1, qRound64(mixed.frameCount() * double(outputRate) / mixed.sampleRate));
+            prepared.payload.resize(static_cast<qsizetype>(outputFrames * prepared.bytesPerFrame));
+            for (qint64 frame = 0; frame < outputFrames; ++frame) {
+                const double position = frame * double(mixed.sampleRate) / outputRate;
+                const qint64 first = std::min<qint64>(mixed.frameCount() - 1, static_cast<qint64>(position));
+                const qint64 second = std::min<qint64>(mixed.frameCount() - 1, first + 1);
+                const double fraction = position - first;
+                const float left = float(mixed.interleaved[size_t(first) * 2] * (1 - fraction) + mixed.interleaved[size_t(second) * 2] * fraction);
+                const float right = float(mixed.interleaved[size_t(first) * 2 + 1] * (1 - fraction) + mixed.interleaved[size_t(second) * 2 + 1] * fraction);
+                for (int channel = 0; channel < outputChannels; ++channel) {
+                    const float sample = channel == 0 ? left : (channel == 1 ? right : 0.0f);
+                    const qsizetype offset = qsizetype((frame * outputChannels + channel) * sampleBytes);
+                    switch (format.sampleFormat()) {
+                    case QAudioFormat::UInt8: prepared.payload[offset] = char(qBound(0, qRound(sample * 127.0f + 128.0f), 255)); break;
+                    case QAudioFormat::Int16: reinterpret_cast<qint16 *>(prepared.payload.data() + offset)[0] = qint16(qBound(-32768, qRound(sample * 32767.0f), 32767)); break;
+                    case QAudioFormat::Int32: reinterpret_cast<qint32 *>(prepared.payload.data() + offset)[0] = qint32(std::clamp<double>(sample * 2147483647.0, -2147483648.0, 2147483647.0)); break;
+                    case QAudioFormat::Float: reinterpret_cast<float *>(prepared.payload.data() + offset)[0] = sample; break;
+                    case QAudioFormat::Unknown:
+                    case QAudioFormat::NSampleFormats: break;
+                    }
                 }
             }
-        }
-        if (audioSink) {
-            audioSink->stop();
-            delete audioSink;
-        }
-        if (audioBuffer) {
-            audioBuffer->close();
-            delete audioBuffer;
-        }
-        audioBuffer = new QBuffer(this);
-        audioBuffer->setData(payload);
-        audioBuffer->open(QIODevice::ReadOnly);
-        audioSink = new QAudioSink(device, format, this);
-        connect(audioSink, &QAudioSink::stateChanged, this, [this](QAudio::State state) {
-            if (state == QAudio::IdleState || state == QAudio::StoppedState) audioPlayButton->setText(QStringLiteral("▶  Play processed audio"));
-        });
-        audioSink->start(audioBuffer);
-        audioPlayButton->setText(QStringLiteral("■  Stop audio"));
-        statusBar()->showMessage(QStringLiteral("Playing processed audio · %1× · %2 pitch layer(s)")
-            .arg(speedControl->value() / 100.0, 0, 'f', 2).arg(audioPitchShifts().size()));
+            return prepared;
+        }));
     }
 
     std::vector<double> audioPitchShifts() const
@@ -1451,26 +2051,21 @@ private:
         return shifts.empty() ? std::vector<double>{0.0} : shifts;
     }
 
-    AudioBuffer processAudio(const QString &path, QString *error) const
-    {
-        const std::vector<double> shifts = audioPitchShifts();
-        AudioBuffer mixed;
-        mixed.sampleRate = 48000;
-        mixed.channels = 2;
-        for (double shift : shifts) {
-            AudioBuffer layer = MediaEngine::decodeAudioAndStretch(path, shift, speedControl->value() / 100.0, error);
-            if ((error && !error->isEmpty()) || layer.frameCount() == 0) return {};
-            if (mixed.frameCount() < layer.frameCount()) mixed.interleaved.resize(size_t(layer.frameCount()) * 2, 0.0f);
-            for (size_t i = 0; i < layer.interleaved.size(); ++i) mixed.interleaved[i] += layer.interleaved[i] / float(shifts.size());
-        }
-        return MediaEngine::applyAudioEffects(std::move(mixed), audioEffects());
-    }
-
     std::vector<simpli::AudioEffect> audioEffects() const
     {
         std::vector<simpli::AudioEffect> result;
         for (const auto &filter : audioFilters) {
             if (filter->type == QStringLiteral("Bitcrusher")) result.push_back({filter->type, filter->bits, filter->downsample});
+            else if (filter->type == QStringLiteral("Vibrato")) {
+                simpli::AudioEffect effect;
+                effect.type = filter->type;
+                effect.vibratoGainDb = filter->vibratoGainDb;
+                effect.vibratoSemitones = filter->vibratoSemitones;
+                effect.vibratoFrequency = filter->vibratoFrequency;
+                effect.vibratoBlend = filter->vibratoBlend;
+                effect.vibratoPoints = filter->vibratoPoints;
+                result.push_back(std::move(effect));
+            }
         }
         return result;
     }
@@ -1479,7 +2074,7 @@ private:
     {
         bool accepted = false;
         const QString type = QInputDialog::getItem(this, QStringLiteral("Add audio effect"), QStringLiteral("Choose an effect"),
-            {QStringLiteral("Multi Pitch"), QStringLiteral("Bitcrusher")}, 0, false, &accepted);
+            {QStringLiteral("Multi Pitch"), QStringLiteral("Bitcrusher"), QStringLiteral("Vibrato")}, 0, false, &accepted);
         if (!accepted) return;
         if (type == QStringLiteral("Multi Pitch") && std::any_of(audioFilters.begin(), audioFilters.end(), [](const auto &filter) { return filter->type == QStringLiteral("Multi Pitch"); })) {
             statusBar()->showMessage(QStringLiteral("Multi Pitch is already in the audio effect stack"));
@@ -1539,6 +2134,10 @@ private:
                 model->downsample = qBound(1, qRound(value), 64);
                 dirty = true;
             });
+        } else if (model->type == QStringLiteral("Vibrato")) {
+            auto *open = makeButton(QStringLiteral("Open Graph"), true);
+            connect(open, &QPushButton::clicked, this, [this, model] { showVibratoGraph(model); });
+            layout->addWidget(open);
         }
         connect(remove, &QPushButton::clicked, this, [this, model, card] {
             undoStack->clear();
@@ -1549,6 +2148,120 @@ private:
         audioEffectList->addWidget(card);
     }
 
+    void showVibratoGraph(const std::shared_ptr<AudioFilter> &model)
+    {
+        QDialog dialog(this);
+        dialog.setWindowTitle(QStringLiteral("Vibrato"));
+        resizeDialogForPhone(dialog, QSize(820, 500));
+        auto *root = new QVBoxLayout(&dialog);
+        addPhoneDialogHeader(dialog, root, QStringLiteral("Vibrato"));
+        auto *mainRow = new QHBoxLayout;
+        auto *controlRow = new QHBoxLayout;
+        auto addVerticalControl = [this, &controlRow](const QString &title, double minimum, double maximum, double initial,
+            int units, int decimals, std::function<void(double)> apply) {
+            auto *column = new QWidget;
+            auto *columnLayout = new QVBoxLayout(column);
+            columnLayout->setContentsMargins(2, 0, 2, 0);
+            columnLayout->addWidget(label(title, QStringLiteral("muted")), 0, Qt::AlignHCenter);
+            auto *slider = new QSlider(Qt::Vertical);
+            slider->setRange(qRound(minimum * units), qRound(maximum * units));
+            slider->setValue(qRound(initial * units));
+            slider->setMinimumHeight(240);
+            columnLayout->addWidget(slider, 1, Qt::AlignHCenter);
+            auto *number = new QDoubleSpinBox;
+            number->setRange(minimum, maximum);
+            number->setDecimals(decimals);
+            number->setSingleStep(1.0 / units);
+            number->setValue(initial);
+            number->setMaximumWidth(92);
+            columnLayout->addWidget(number);
+            connect(slider, &QSlider::valueChanged, this, [number, apply, units](int value) {
+                const double amount = value / double(units);
+                const QSignalBlocker blocker(number);
+                number->setValue(amount);
+                apply(amount);
+            });
+            connect(number, &QDoubleSpinBox::valueChanged, this, [slider, apply, units](double value) {
+                const QSignalBlocker blocker(slider);
+                slider->setValue(qRound(value * units));
+                apply(value);
+            });
+            controlRow->addWidget(column);
+            return number;
+        };
+        auto *gain = addVerticalControl(QStringLiteral("Output gain (dB)"), -60.0, 24.0, model->vibratoGainDb, 100, 2,
+            [this, model](double value) { model->vibratoGainDb = value; dirty = true; });
+        auto *semitones = addVerticalControl(QStringLiteral("Max semitones (±)"), 0.0, 24.0, model->vibratoSemitones, 100, 2,
+            [this, model](double value) { model->vibratoSemitones = value; dirty = true; });
+        mainRow->addLayout(controlRow);
+
+        auto *graphColumn = new QVBoxLayout;
+        graphColumn->addWidget(label(QStringLiteral("Graph"), QStringLiteral("eyebrow")));
+        auto *graph = new VibratoGraphWidget(&model->vibratoPoints);
+        graph->changed = [this] { dirty = true; };
+        graphColumn->addWidget(graph, 1);
+        auto *blend = new QCheckBox(QStringLiteral("Blend graph edges"));
+        blend->setChecked(model->vibratoBlend);
+        graph->setBlend(model->vibratoBlend);
+        connect(blend, &QCheckBox::toggled, this, [this, model, graph](bool value) { model->vibratoBlend = value; graph->setBlend(value); dirty = true; });
+        graphColumn->addWidget(blend);
+
+        auto *frequencyRow = new QHBoxLayout;
+        frequencyRow->addWidget(label(QStringLiteral("Modulation freq. (Hz)"), QStringLiteral("muted")));
+        auto *frequency = new QDoubleSpinBox;
+        frequency->setRange(0.001, 1000.0);
+        frequency->setDecimals(3);
+        frequency->setSingleStep(0.1);
+        frequency->setValue(model->vibratoFrequency);
+        frequency->setMaximumWidth(108);
+        frequencyRow->addWidget(frequency);
+        auto *frequencySlider = new QSlider(Qt::Horizontal);
+        frequencySlider->setRange(0, 1000);
+        const auto toSlider = [](double value) { return qRound(std::log(value / 0.001) / std::log(1000.0 / 0.001) * 1000.0); };
+        const auto fromSlider = [](int value) { return 0.001 * std::pow(1000.0 / 0.001, value / 1000.0); };
+        frequencySlider->setValue(toSlider(model->vibratoFrequency));
+        frequencyRow->addWidget(frequencySlider, 1);
+        graphColumn->addLayout(frequencyRow);
+        connect(frequencySlider, &QSlider::valueChanged, this, [this, model, frequency, fromSlider](int value) {
+            const double amount = fromSlider(value);
+            const QSignalBlocker blocker(frequency);
+            frequency->setValue(amount);
+            model->vibratoFrequency = amount;
+            dirty = true;
+        });
+        connect(frequency, &QDoubleSpinBox::valueChanged, this, [this, model, frequencySlider, toSlider](double value) {
+            const QSignalBlocker blocker(frequencySlider);
+            frequencySlider->setValue(toSlider(value));
+            model->vibratoFrequency = value;
+            dirty = true;
+        });
+        mainRow->addLayout(graphColumn, 1);
+        root->addLayout(mainRow, 1);
+
+        auto *bottom = new QHBoxLayout;
+        auto *reset = makeButton(QStringLiteral("Reset"));
+        bottom->addWidget(reset);
+        bottom->addStretch();
+        auto *close = makeButton(QStringLiteral("Close"), true);
+        bottom->addWidget(close);
+        root->addLayout(bottom);
+        connect(reset, &QPushButton::clicked, &dialog, [this, model, graph, gain, semitones, frequency, blend] {
+            model->vibratoPoints = {{0.0, -1.0}, {0.5, 1.0}, {1.0, -1.0}};
+            model->vibratoGainDb = 0.0;
+            model->vibratoSemitones = 12.0;
+            model->vibratoFrequency = 1.0;
+            model->vibratoBlend = false;
+            gain->setValue(0.0);
+            semitones->setValue(12.0);
+            frequency->setValue(1.0);
+            blend->setChecked(false);
+            graph->update();
+            dirty = true;
+        });
+        connect(close, &QPushButton::clicked, &dialog, &QDialog::accept);
+        dialog.exec();
+    }
+
     void exportVideo()
     {
         if (importedClips.empty()) {
@@ -1557,9 +2270,24 @@ private:
         }
         QString output = QFileDialog::getSaveFileName(this, QStringLiteral("Export timeline video"), projectName + QStringLiteral(".mp4"),
             QStringLiteral("MP4 video (*.mp4);;QuickTime video (*.mov);;Matroska video (*.mkv);;AVI video (*.avi);;WebM video (*.webm);;All files (*)"),
-            nullptr, QFileDialog::DontUseNativeDialog);
+            nullptr, fileDialogOptions());
         if (output.isEmpty()) return;
-        if (QFileInfo(output).suffix().isEmpty()) output += QStringLiteral(".mp4");
+        const QUrl outputUrl(output);
+        const bool outputIsContentUri = outputUrl.scheme() == QStringLiteral("content");
+        if (!outputIsContentUri && QFileInfo(output).suffix().isEmpty()) output += QStringLiteral(".mp4");
+        QString renderOutput = output;
+        if (isPhoneBuild() && outputIsContentUri) {
+            const QString appData = QStandardPaths::writableLocation(QStandardPaths::AppLocalDataLocation);
+            const QString exportDirectory = QDir(appData).filePath(QStringLiteral("Exports"));
+            if (appData.isEmpty() || !QDir().mkpath(exportDirectory)) {
+                QMessageBox::warning(this, QStringLiteral("Could not export video"), QStringLiteral("Could not create the app's temporary export folder."));
+                return;
+            }
+            QString fileName = outputUrl.fileName(QUrl::FullyDecoded);
+            if (fileName.isEmpty() || fileName == QStringLiteral("document")) fileName = projectName + QStringLiteral(".mp4");
+            if (QFileInfo(fileName).suffix().isEmpty()) fileName += QStringLiteral(".mp4");
+            renderOutput = QDir(exportDirectory).filePath(fileName);
+        }
 
         std::vector<VideoSegment> segments;
         segments.reserve(importedClips.size());
@@ -1573,7 +2301,10 @@ private:
                 filter->verticalAmplitude, filter->horizontalAmplitude, filter->verticalPhase,
                 filter->horizontalPhase, filter->angle, filter->background, filter->gradient,
                 filter->panCropAngle, filter->cropLeft, filter->cropRight, filter->cropTop, filter->cropBottom,
-                filter->flipHorizontal, filter->flipVertical});
+                filter->flipHorizontal, filter->flipVertical, filter->tilesX, filter->tilesY, filter->shakeX, filter->shakeY,
+                filter->shakeRotate, filter->shakeZoom, filter->scrollSpeedX, filter->scrollSpeedY, filter->scrollOffsetX,
+                filter->scrollOffsetY, filter->channelNormalize, filter->channelRows, filter->labLightness, filter->labA,
+                filter->labB, filter->invertLuminance, filter->labDesaturate, filter->curves, filter->smoothCurves});
         }
         const std::vector<double> pitches = audioPitchShifts();
         const std::vector<simpli::AudioEffect> audioFx = audioEffects();
@@ -1600,10 +2331,23 @@ private:
                     filter->verticalAmplitude, filter->horizontalAmplitude, filter->verticalPhase,
                     filter->horizontalPhase, filter->angle, filter->background, filter->gradient,
                     filter->panCropAngle, filter->cropLeft, filter->cropRight, filter->cropTop, filter->cropBottom,
-                    filter->flipHorizontal, filter->flipVertical});
+                    filter->flipHorizontal, filter->flipVertical, filter->tilesX, filter->tilesY, filter->shakeX, filter->shakeY,
+                    filter->shakeRotate, filter->shakeZoom, filter->scrollSpeedX, filter->scrollSpeedY, filter->scrollOffsetX,
+                    filter->scrollOffsetY, filter->channelNormalize, filter->channelRows, filter->labLightness, filter->labA,
+                    filter->labB, filter->invertLuminance, filter->labDesaturate, filter->curves, filter->smoothCurves});
                 for (const auto &filter : stepAudio) {
                     if (filter->type == QStringLiteral("Multi Pitch")) step.pitches.insert(step.pitches.end(), filter->pitches.begin(), filter->pitches.end());
                     else if (filter->type == QStringLiteral("Bitcrusher")) step.audioEffects.push_back({filter->type, filter->bits, filter->downsample});
+                    else if (filter->type == QStringLiteral("Vibrato")) {
+                        simpli::AudioEffect effect;
+                        effect.type = filter->type;
+                        effect.vibratoGainDb = filter->vibratoGainDb;
+                        effect.vibratoSemitones = filter->vibratoSemitones;
+                        effect.vibratoFrequency = filter->vibratoFrequency;
+                        effect.vibratoBlend = filter->vibratoBlend;
+                        effect.vibratoPoints = filter->vibratoPoints;
+                        step.audioEffects.push_back(std::move(effect));
+                    }
                 }
                 if (step.pitches.empty()) step.pitches.push_back(0.0);
                 step.speed = stepSpeed / 100.0;
@@ -1636,8 +2380,10 @@ private:
         actions->addStretch();
         actions->addWidget(closeButton);
         progressLayout->addLayout(actions);
-        progressDialog->resize(430, 150);
-        connect(openButton, &QPushButton::clicked, this, [output] { QDesktopServices::openUrl(QUrl::fromLocalFile(output)); });
+        resizeDialogForPhone(*progressDialog, QSize(430, 150));
+        connect(openButton, &QPushButton::clicked, this, [output, outputIsContentUri] {
+            QDesktopServices::openUrl(outputIsContentUri ? QUrl(output) : QUrl::fromLocalFile(output));
+        });
         connect(folderButton, &QPushButton::clicked, this, [output] { QDesktopServices::openUrl(QUrl::fromLocalFile(QFileInfo(output).absolutePath())); });
         connect(closeButton, &QPushButton::clicked, progressDialog, &QDialog::accept);
         progressDialog->show();
@@ -1663,7 +2409,7 @@ private:
             closeButton->setEnabled(true);
             statusBar()->showMessage(QStringLiteral("Export complete · %1").arg(QFileInfo(result.path).fileName()));
         });
-        watcher->setFuture(QtConcurrent::run([output, sourcePath, renderType, segments = std::move(segments),
+        watcher->setFuture(QtConcurrent::run([output, renderOutput, outputIsContentUri, sourcePath, renderType, segments = std::move(segments),
             videoEffects = std::move(videoEffects), pitches, audioFx, speed, ihtxPassCount, ihtxExportLength,
             compilationSteps = std::move(compilationSteps), progressBar]() mutable {
             ExportResult result;
@@ -1691,7 +2437,7 @@ private:
                     sequenceStartUs += std::max<qint64>(1, rendered.durationUs);
                 }
                 const auto concatProgress = [&updateProgress](int value) { updateProgress(85 + value * 15 / 100); };
-                result.success = MediaEngine::renderVideo(output, std::move(concatenated), {}, {0.0}, 1.0, {},
+                result.success = MediaEngine::renderVideo(renderOutput, std::move(concatenated), {}, {0.0}, 1.0, {},
                     &result.error, concatProgress, sequenceStartUs / 1000000.0);
             } else if (renderType == QStringLiteral("IHTX")) {
                 QTemporaryDir temporary;
@@ -1711,11 +2457,34 @@ private:
                     currentSource = target;
                 }
                 const auto concatProgress = [&updateProgress](int value) { updateProgress(80 + value * 20 / 100); };
-                result.success = MediaEngine::renderVideo(output, std::move(completedExports), {}, {0.0}, 1.0, {},
+                result.success = MediaEngine::renderVideo(renderOutput, std::move(completedExports), {}, {0.0}, 1.0, {},
                     &result.error, concatProgress, ihtxExportLength * ihtxPassCount);
             } else {
-                result.success = MediaEngine::renderVideo(output, std::move(segments), videoEffects,
+                result.success = MediaEngine::renderVideo(renderOutput, std::move(segments), videoEffects,
                     pitches, speed, audioFx, &result.error, updateProgress);
+            }
+            if (result.success && outputIsContentUri) {
+                QFile rendered(renderOutput);
+                QFile destination(output);
+                if (!rendered.open(QIODevice::ReadOnly) || !destination.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
+                    result.success = false;
+                    result.error = QStringLiteral("The video rendered, but Android could not write it to the selected location: %1")
+                        .arg(destination.errorString().isEmpty() ? rendered.errorString() : destination.errorString());
+                    return result;
+                }
+                QByteArray block;
+                while (!(block = rendered.read(1024 * 1024)).isEmpty()) {
+                    if (destination.write(block) != block.size()) {
+                        result.success = false;
+                        result.error = QStringLiteral("The video rendered, but Android could not finish writing it: %1").arg(destination.errorString());
+                        break;
+                    }
+                }
+                if (rendered.error() != QFileDevice::NoError || !destination.flush()) {
+                    result.success = false;
+                    result.error = QStringLiteral("The video rendered, but Android could not finish writing it: %1")
+                        .arg(destination.errorString().isEmpty() ? rendered.errorString() : destination.errorString());
+                }
             }
             return result;
         }));
@@ -1726,7 +2495,8 @@ private:
         const QStringList choices = {QStringLiteral("HSL Adjust"), QStringLiteral("Color Corrector (Secondary)"), QStringLiteral("Invert"), QStringLiteral("Swirl"),
             QStringLiteral("Wave"), QStringLiteral("Mirror"), QStringLiteral("Pinch/Punch"),
             QStringLiteral("Threshold"), QStringLiteral("Gradient Map"), QStringLiteral("Pan/Crop"),
-            QStringLiteral("Dunaj Flip"), QStringLiteral("Slow Down")};
+            QStringLiteral("Dunaj Flip"), QStringLiteral("Slow Down"), QStringLiteral("Tiles"),
+            QStringLiteral("Shake"), QStringLiteral("Scroll"), QStringLiteral("Channel Blend"), QStringLiteral("LAB Adjust"), QStringLiteral("Color Curves")};
         bool ok = false;
         const QString selected = QInputDialog::getItem(this, QStringLiteral("Add filter"), QStringLiteral("Choose a filter"), choices, 0, false, &ok);
         if (!ok) return;
@@ -1847,6 +2617,57 @@ private:
                 refreshCurrentVideoFrame();
                 dirty = true;
             });
+        } else if (selected == QStringLiteral("Tiles")) {
+            addScaledSlider(layout, QStringLiteral("X tiles"), 1, 10, model->tilesX, 1, 0, QStringLiteral("3"), [this, model](double v) { model->tilesX = qBound(1, qRound(v), 10); refreshVideoFrame(); dirty = true; });
+            addScaledSlider(layout, QStringLiteral("Y tiles"), 1, 10, model->tilesY, 1, 0, QStringLiteral("3"), [this, model](double v) { model->tilesY = qBound(1, qRound(v), 10); refreshVideoFrame(); dirty = true; });
+        } else if (selected == QStringLiteral("Shake")) {
+            addScaledSlider(layout, QStringLiteral("X"), 0, 10000, qRound(model->shakeX * 100), 100, 2, QStringLiteral("10.00"), [this, model](double v) { model->shakeX = v; refreshVideoFrame(); dirty = true; });
+            addScaledSlider(layout, QStringLiteral("Y"), 0, 10000, qRound(model->shakeY * 100), 100, 2, QStringLiteral("10.00"), [this, model](double v) { model->shakeY = v; refreshVideoFrame(); dirty = true; });
+            auto *rotate = new QCheckBox(QStringLiteral("Rotate"));
+            rotate->setChecked(model->shakeRotate);
+            layout->addWidget(rotate);
+            connect(rotate, &QCheckBox::toggled, this, [this, model](bool value) { model->shakeRotate = value; refreshVideoFrame(); dirty = true; });
+            addScaledSlider(layout, QStringLiteral("Zooming"), 100, 300, qRound(model->shakeZoom * 100), 100, 2, QStringLiteral("1.00"), [this, model](double v) { model->shakeZoom = v; refreshVideoFrame(); dirty = true; });
+        } else if (selected == QStringLiteral("Scroll")) {
+            addScaledSlider(layout, QStringLiteral("X Speed"), 0, 1000, qRound(model->scrollSpeedX * 1000), 1000, 3, QStringLiteral("0.100"), [this, model](double v) { model->scrollSpeedX = v; refreshVideoFrame(); dirty = true; });
+            addScaledSlider(layout, QStringLiteral("Y Speed"), 0, 1000, qRound(model->scrollSpeedY * 1000), 1000, 3, QStringLiteral("0.100"), [this, model](double v) { model->scrollSpeedY = v; refreshVideoFrame(); dirty = true; });
+            addScaledSlider(layout, QStringLiteral("X Offset"), 0, 1000, qRound(model->scrollOffsetX * 1000), 1000, 3, QStringLiteral("0.000"), [this, model](double v) { model->scrollOffsetX = v; refreshVideoFrame(); dirty = true; });
+            addScaledSlider(layout, QStringLiteral("Y Offset"), 0, 1000, qRound(model->scrollOffsetY * 1000), 1000, 3, QStringLiteral("0.000"), [this, model](double v) { model->scrollOffsetY = v; refreshVideoFrame(); dirty = true; });
+        } else if (selected == QStringLiteral("Channel Blend")) {
+            auto *normalize = new QCheckBox(QStringLiteral("Normalize"));
+            normalize->setChecked(model->channelNormalize);
+            layout->addWidget(normalize);
+            connect(normalize, &QCheckBox::toggled, this, [this, model](bool value) { model->channelNormalize = value; refreshVideoFrame(); dirty = true; });
+            const QStringList rowNames = {QStringLiteral("Red Output"), QStringLiteral("Green Output"), QStringLiteral("Blue Output"), QStringLiteral("Alpha Output")};
+            const QStringList argNames = {QStringLiteral("Red weighting"), QStringLiteral("Green weighting"), QStringLiteral("Blue weighting"), QStringLiteral("Alpha weighting"), QStringLiteral("Offset")};
+            for (int row = 0; row < 4; ++row) {
+                auto *group = new QGroupBox(rowNames[row]);
+                auto *form = new QVBoxLayout(group);
+                form->setContentsMargins(8, 6, 8, 7);
+                for (int col = 0; col < 5; ++col) {
+                    const int key = row * 5 + col;
+                    addScaledSlider(form, argNames[col], -10000, 10000, qRound(model->channelRows[size_t(row)][size_t(col)] * 1000), 1000, 3,
+                        QStringLiteral("0.000"), [this, model, row, col](double v) { model->channelRows[size_t(row)][size_t(col)] = v; refreshVideoFrame(); dirty = true; });
+                }
+                layout->addWidget(group);
+            }
+        } else if (selected == QStringLiteral("LAB Adjust")) {
+            addScaledSlider(layout, QStringLiteral("Lightness"), 0, 200, qRound(model->labLightness * 100), 100, 2,
+                QStringLiteral("1.00"), [this, model](double v) { model->labLightness = v; refreshVideoFrame(); dirty = true; });
+            addScaledSlider(layout, QStringLiteral("Channel a"), -100, 100, qRound(model->labA * 100), 100, 2,
+                QStringLiteral("0.00"), [this, model](double v) { model->labA = v; refreshVideoFrame(); dirty = true; });
+            addScaledSlider(layout, QStringLiteral("Channel b"), -100, 100, qRound(model->labB * 100), 100, 2,
+                QStringLiteral("0.00"), [this, model](double v) { model->labB = v; refreshVideoFrame(); dirty = true; });
+            auto *invert = new QCheckBox(QStringLiteral("Invert luminance"));
+            invert->setChecked(model->invertLuminance);
+            layout->addWidget(invert);
+            connect(invert, &QCheckBox::toggled, this, [this, model](bool value) { model->invertLuminance = value; refreshVideoFrame(); dirty = true; });
+            addScaledSlider(layout, QStringLiteral("Desaturate"), 0, 100, qRound(model->labDesaturate * 100), 100, 2,
+                QStringLiteral("0.00"), [this, model](double v) { model->labDesaturate = v; refreshVideoFrame(); dirty = true; });
+        } else if (selected == QStringLiteral("Color Curves")) {
+            auto *open = makeButton(QStringLiteral("Open Editor"), true);
+            connect(open, &QPushButton::clicked, this, [this, model] { showColorCurvesEditor(model); });
+            layout->addWidget(open);
         }
         effectList->addWidget(filter);
         connect(remove, &QPushButton::clicked, this, [this, filter, model] {
@@ -1858,6 +2679,54 @@ private:
         });
     }
 
+    void showColorCurvesEditor(const std::shared_ptr<VideoFilter> &model)
+    {
+        const auto original = model->curves;
+        const bool originalSmooth = model->smoothCurves;
+        auto working = original;
+        QDialog dialog(this);
+        dialog.setWindowTitle(QStringLiteral("Color Curves"));
+        resizeDialogForPhone(dialog, QSize(820, 610));
+        auto *layout = new QVBoxLayout(&dialog);
+        addPhoneDialogHeader(dialog, layout, QStringLiteral("Color Curves"));
+        auto *toolbar = new QHBoxLayout;
+        toolbar->addWidget(label(QStringLiteral("Channel"), QStringLiteral("muted")));
+        auto *channel = new QComboBox;
+        channel->addItems({QStringLiteral("All"), QStringLiteral("Red"), QStringLiteral("Green"), QStringLiteral("Blue")});
+        toolbar->addWidget(channel);
+        auto *showAll = new QCheckBox(QStringLiteral("Show all channels"));
+        showAll->setChecked(true);
+        toolbar->addWidget(showAll);
+        auto *smooth = new QCheckBox(QStringLiteral("Smooth Bezier curve"));
+        smooth->setChecked(model->smoothCurves);
+        toolbar->addWidget(smooth);
+        toolbar->addStretch();
+        layout->addLayout(toolbar);
+        auto *graph = new ColorCurveWidget(&working);
+        graph->setShowAll(true);
+        graph->setSmooth(model->smoothCurves);
+        layout->addWidget(graph, 1);
+        auto *help = label(QStringLiteral("Choose a channel, then drag its points. Double-click the graph to add a point or double-click an existing point to remove it."), QStringLiteral("muted"));
+        help->setWordWrap(true);
+        layout->addWidget(help);
+        connect(channel, &QComboBox::currentIndexChanged, graph, [graph](int value) { graph->setChannel(value); });
+        connect(showAll, &QCheckBox::toggled, graph, [graph](bool value) { graph->setShowAll(value); });
+        auto *buttons = new QDialogButtonBox(QDialogButtonBox::Cancel | QDialogButtonBox::Apply);
+        layout->addWidget(buttons);
+        connect(buttons->button(QDialogButtonBox::Apply), &QPushButton::clicked, &dialog, &QDialog::accept);
+        connect(buttons->button(QDialogButtonBox::Cancel), &QPushButton::clicked, &dialog, &QDialog::reject);
+        if (dialog.exec() == QDialog::Accepted) {
+            model->curves = std::move(working);
+            model->smoothCurves = smooth->isChecked();
+            refreshVideoFrame();
+            dirty = true;
+        } else {
+            model->curves = original;
+            model->smoothCurves = originalSmooth;
+            refreshVideoFrame();
+        }
+    }
+
     void showPanCropEditor(const std::shared_ptr<VideoFilter> &model)
     {
         if (sourceFrame.isNull()) {
@@ -1866,11 +2735,12 @@ private:
         }
         QDialog dialog(this);
         dialog.setWindowTitle(QStringLiteral("Pan/Crop editor"));
-        dialog.resize(800, 590);
+        resizeDialogForPhone(dialog, QSize(800, 590));
         auto *layout = new QVBoxLayout(&dialog);
+        addPhoneDialogHeader(dialog, layout, QStringLiteral("Pan/Crop editor"));
         auto *preview = label(QString(), QStringLiteral("muted"));
         preview->setAlignment(Qt::AlignCenter);
-        preview->setMinimumSize(520, 310);
+        preview->setMinimumSize(isPhoneBuild() ? QSize(260, 180) : QSize(520, 310));
         preview->setStyleSheet(QStringLiteral("background:#0d120f;border:1px solid #27312c;border-radius:8px;"));
         layout->addWidget(preview, 1);
         auto *controls = new QGridLayout;
@@ -1932,8 +2802,9 @@ private:
     {
         QDialog dialog(this);
         dialog.setWindowTitle(QStringLiteral("Gradient Map points"));
-        dialog.resize(560, 390);
+        resizeDialogForPhone(dialog, QSize(560, 390));
         auto *layout = new QVBoxLayout(&dialog);
+        addPhoneDialogHeader(dialog, layout, QStringLiteral("Gradient Map"));
         layout->addWidget(label(QStringLiteral("Set each point's position and RGBA color. Colors interpolate between points."), QStringLiteral("muted")));
         auto *table = new QTableWidget(&dialog);
         table->setColumnCount(3);
@@ -1942,7 +2813,7 @@ private:
         table->horizontalHeader()->setSectionResizeMode(1, QHeaderView::Stretch);
         table->horizontalHeader()->setSectionResizeMode(2, QHeaderView::ResizeToContents);
         table->verticalHeader()->hide();
-        table->setMinimumHeight(180);
+        table->setMinimumHeight(isPhoneBuild() ? 120 : 180);
         layout->addWidget(table, 1);
         std::vector<GradientStop> working = model->gradient;
         if (working.size() < 2) working = {{0.0, QColor(0, 0, 0, 0)}, {0.5, QColor(0, 0, 0, 0)}, {1.0, QColor(0, 0, 0, 0)}};
@@ -2059,10 +2930,44 @@ private:
             filter->verticalAmplitude, filter->horizontalAmplitude, filter->verticalPhase,
             filter->horizontalPhase, filter->angle, filter->background, filter->gradient,
             filter->panCropAngle, filter->cropLeft, filter->cropRight, filter->cropTop, filter->cropBottom,
-            filter->flipHorizontal, filter->flipVertical});
-        const QImage image = MediaEngine::applyVideoEffects(sourceFrame, videoEffects);
+            filter->flipHorizontal, filter->flipVertical, filter->tilesX, filter->tilesY, filter->shakeX, filter->shakeY,
+            filter->shakeRotate, filter->shakeZoom, filter->scrollSpeedX, filter->scrollSpeedY, filter->scrollOffsetX,
+            filter->scrollOffsetY, filter->channelNormalize, filter->channelRows, filter->labLightness, filter->labA,
+            filter->labB, filter->invertLuminance, filter->labDesaturate, filter->curves, filter->smoothCurves});
         const QSize target = videoCanvas->size();
-        videoCanvas->setPixmap(QPixmap::fromImage(image).scaled(target, Qt::KeepAspectRatio, Qt::SmoothTransformation));
+        const QSize renderSize = sourceFrame.size().scaled(target, Qt::KeepAspectRatio);
+        const double timeSeconds = currentTimeUs / 1000000.0;
+        if (simpli::GpuEffectRenderer::hasPixelEffects(videoEffects)) {
+            if (!previewGpuAttempted) {
+                previewGpuAttempted = true;
+                previewGpu = simpli::GpuEffectRenderer::create();
+            }
+            if (previewGpu && simpli::GpuEffectRenderer::supports(videoEffects)) {
+                const QImage rendered = previewGpu->render(sourceFrame, videoEffects, renderSize, timeSeconds);
+                if (!rendered.isNull()) {
+                    videoCanvas->setPixmap(QPixmap::fromImage(rendered));
+                    videoCanvas->setText(QString());
+                    return;
+                }
+                previewGpu.reset();
+            }
+            const quint64 requestId = ++previewRenderRequestId;
+            const QImage frame = sourceFrame;
+            auto *watcher = new QFutureWatcher<QImage>(this);
+            connect(watcher, &QFutureWatcher<QImage>::finished, this, [this, watcher, requestId] {
+                const QImage rendered = watcher->result();
+                watcher->deleteLater();
+                if (requestId != previewRenderRequestId || rendered.isNull()) return;
+                videoCanvas->setPixmap(QPixmap::fromImage(rendered));
+                videoCanvas->setText(QString());
+            });
+            watcher->setFuture(QtConcurrent::run([frame, videoEffects, renderSize, timeSeconds] {
+                return MediaEngine::applyVideoEffects(frame, videoEffects, timeSeconds)
+                    .scaled(renderSize, Qt::IgnoreAspectRatio, Qt::SmoothTransformation);
+            }));
+            return;
+        }
+        videoCanvas->setPixmap(QPixmap::fromImage(sourceFrame).scaled(target, Qt::KeepAspectRatio, Qt::SmoothTransformation));
         videoCanvas->setText(QString());
     }
 
@@ -2076,10 +2981,8 @@ private:
     void refreshCurrentVideoFrame()
     {
         if (activeMediaPath.isEmpty()) return;
-        const MediaInfo info = MediaEngine::inspect(activeMediaPath);
-        if (!info.hasVideo) return;
-        sourceFrame = MediaEngine::decodeVideoFrame(activeMediaPath, qRound64(currentTimeUs * videoPlaybackRate()));
-        refreshVideoFrame();
+        if (!activeMediaInfo.hasVideo) return;
+        requestVideoFrame(activeMediaPath, qRound64(currentTimeUs * videoPlaybackRate()));
     }
 
     bool maybeSave()
@@ -2109,10 +3012,10 @@ private:
         QString path = projectFilePath;
         if (path.isEmpty()) {
             path = QFileDialog::getSaveFileName(this, QStringLiteral("Save project"), projectName + QStringLiteral(".") + suffix,
-                QStringLiteral("SimpliFX project (*.%1);;All files (*)").arg(suffix), nullptr, QFileDialog::DontUseNativeDialog);
+                QStringLiteral("SimpliFX project (*.%1);;All files (*)").arg(suffix), nullptr, fileDialogOptions());
         }
         if (path.isEmpty()) return false;
-        if (QFileInfo(path).suffix().isEmpty()) path += QStringLiteral(".") + suffix;
+        if (QUrl(path).scheme() != QStringLiteral("content") && QFileInfo(path).suffix().isEmpty()) path += QStringLiteral(".") + suffix;
         QFile file(path);
         if (!file.open(QIODevice::WriteOnly)) {
             QMessageBox::warning(this, QStringLiteral("Could not save project"), file.errorString());
@@ -2120,7 +3023,7 @@ private:
         }
         QDataStream stream(&file);
         stream.setVersion(QDataStream::Qt_6_0);
-        stream << quint32(0x53465850) << quint16(11) << projectType << projectName;
+        stream << quint32(0x53465850) << quint16(14) << projectType << projectName;
         stream << quint32(importedClips.size());
         for (const ImportedClip &clip : importedClips) stream << clip.path << clip.start;
         stream << quint32(compilationEffectPaths.size());
@@ -2136,6 +3039,14 @@ private:
             for (const GradientStop &stop : filter->gradient) stream << stop.position << stop.color;
             stream << filter->panCropAngle << filter->cropLeft << filter->cropRight << filter->cropTop << filter->cropBottom
                 << filter->flipHorizontal << filter->flipVertical;
+            stream << filter->tilesX << filter->tilesY << filter->shakeX << filter->shakeY << filter->shakeRotate << filter->shakeZoom
+                << filter->scrollSpeedX << filter->scrollSpeedY << filter->scrollOffsetX << filter->scrollOffsetY << filter->channelNormalize;
+            for (const auto &row : filter->channelRows) for (double value : row) stream << value;
+            stream << filter->labLightness << filter->labA << filter->labB << filter->invertLuminance << filter->labDesaturate << filter->smoothCurves;
+            for (const auto &curve : filter->curves) {
+                stream << quint32(curve.size());
+                for (const CurvePoint &point : curve) stream << point.x << point.y;
+            }
         }
         stream << (speedControl ? speedControl->value() : 100);
         stream << quint32(audioFilters.size());
@@ -2143,6 +3054,9 @@ private:
             stream << filter->type << quint32(filter->pitches.size());
             for (double pitch : filter->pitches) stream << pitch;
             stream << qint32(filter->bits) << qint32(filter->downsample);
+            stream << filter->vibratoGainDb << filter->vibratoSemitones << filter->vibratoFrequency << filter->vibratoBlend
+                << quint32(filter->vibratoPoints.size());
+            for (const CurvePoint &point : filter->vibratoPoints) stream << point.x << point.y;
         }
         file.flush();
         if (stream.status() != QDataStream::Ok || file.error() != QFileDevice::NoError) {
@@ -2170,7 +3084,7 @@ private:
     {
         if (dirty && !maybeSave()) return;
         const QString path = QFileDialog::getOpenFileName(this, QStringLiteral("Open SimpliFX project"), QString(),
-            QStringLiteral("SimpliFX projects (*.ef *.efcomp *.ihtx);;All files (*)"), nullptr, QFileDialog::DontUseNativeDialog);
+            QStringLiteral("SimpliFX projects (*.ef *.efcomp *.ihtx);;All files (*)"), nullptr, fileDialogOptions());
         if (path.isEmpty()) return;
         QFile file(path);
         if (!file.open(QIODevice::ReadOnly)) {
@@ -2183,7 +3097,7 @@ private:
         quint16 schema = 0;
         QString type, name;
         stream >> magic >> schema >> type >> name;
-        if (stream.status() != QDataStream::Ok || magic != 0x53465850 || schema < 1 || schema > 11) {
+        if (stream.status() != QDataStream::Ok || magic != 0x53465850 || schema < 1 || schema > 14) {
             QMessageBox::warning(this, QStringLiteral("Unsupported project"), QStringLiteral("This is not a SimpliFX project format supported by this version."));
             return;
         }
@@ -2217,6 +3131,7 @@ private:
                 auto filter = std::make_shared<VideoFilter>();
                 stream >> filter->type >> filter->hue >> filter->saturation >> filter->luminance
                     >> filter->blend >> filter->amount >> filter->scaleX >> filter->scaleY >> filter->proportional;
+                if (filter->type == QStringLiteral("Channel blend")) filter->type = QStringLiteral("Channel Blend");
                 if (schema >= 5) stream >> filter->centerX >> filter->centerY;
                 if (schema >= 6) stream >> filter->verticalWaves >> filter->horizontalWaves
                     >> filter->verticalAmplitude >> filter->horizontalAmplitude >> filter->verticalPhase
@@ -2231,13 +3146,31 @@ private:
                 if (schema >= 10) stream >> filter->panCropAngle >> filter->cropLeft >> filter->cropRight
                     >> filter->cropTop >> filter->cropBottom >> filter->flipHorizontal >> filter->flipVertical;
                 if (schema == 10) skipDuplicatedSchema10CropFields(stream, *filter);
+                if (schema >= 12) {
+                    stream >> filter->tilesX >> filter->tilesY >> filter->shakeX >> filter->shakeY >> filter->shakeRotate >> filter->shakeZoom
+                        >> filter->scrollSpeedX >> filter->scrollSpeedY >> filter->scrollOffsetX >> filter->scrollOffsetY >> filter->channelNormalize;
+                    for (auto &row : filter->channelRows) for (double &value : row) stream >> value;
+                }
+                if (schema >= 13) {
+                    stream >> filter->labLightness >> filter->labA >> filter->labB >> filter->invertLuminance >> filter->labDesaturate >> filter->smoothCurves;
+                    for (auto &curve : filter->curves) {
+                        quint32 pointCount = 0;
+                        stream >> pointCount;
+                        if (pointCount < 2 || pointCount > 4096) { stream.setStatus(QDataStream::ReadCorruptData); break; }
+                        curve.resize(pointCount);
+                        for (CurvePoint &point : curve) stream >> point.x >> point.y;
+                    }
+                }
                 if (filter->type == QStringLiteral("HSL Adjust") || filter->type == QStringLiteral("Color Corrector (Secondary)")
                     || filter->type == QStringLiteral("Invert")
                     || filter->type == QStringLiteral("Swirl") || filter->type == QStringLiteral("Wave")
                     || filter->type == QStringLiteral("Mirror") || filter->type == QStringLiteral("Pinch/Punch")
                     || filter->type == QStringLiteral("Threshold") || filter->type == QStringLiteral("Gradient Map")
                     || filter->type == QStringLiteral("Pan/Crop") || filter->type == QStringLiteral("Dunaj Flip")
-                    || filter->type == QStringLiteral("Slow Down")) loadedFilters.push_back(filter);
+                    || filter->type == QStringLiteral("Slow Down") || filter->type == QStringLiteral("Tiles")
+                    || filter->type == QStringLiteral("Shake") || filter->type == QStringLiteral("Scroll")
+                    || filter->type == QStringLiteral("Channel Blend") || filter->type == QStringLiteral("LAB Adjust")
+                    || filter->type == QStringLiteral("Color Curves")) loadedFilters.push_back(filter);
             }
         }
         int speed = 100, pitch = 0;
@@ -2263,7 +3196,23 @@ private:
                     filter->bits = qBound(1, int(bits), 16);
                     filter->downsample = qBound(1, int(downsample), 64);
                 }
-                if (filter->type == QStringLiteral("Multi Pitch") || filter->type == QStringLiteral("Bitcrusher")) loadedAudioFilters.push_back(filter);
+                if (schema >= 14) {
+                    stream >> filter->vibratoGainDb >> filter->vibratoSemitones >> filter->vibratoFrequency >> filter->vibratoBlend;
+                    quint32 pointCount = 0;
+                    stream >> pointCount;
+                    if (pointCount == 0 || pointCount > 4096) { stream.setStatus(QDataStream::ReadCorruptData); break; }
+                    filter->vibratoPoints.resize(pointCount);
+                    double lastX = -1.0;
+                    for (CurvePoint &point : filter->vibratoPoints) {
+                        stream >> point.x >> point.y;
+                        if (point.x < 0.0 || point.x > 1.0 || point.y < -1.0 || point.y > 1.0 || point.x <= lastX) {
+                            stream.setStatus(QDataStream::ReadCorruptData); break;
+                        }
+                        lastX = point.x;
+                    }
+                }
+                if (filter->type == QStringLiteral("Multi Pitch") || filter->type == QStringLiteral("Bitcrusher")
+                    || filter->type == QStringLiteral("Vibrato")) loadedAudioFilters.push_back(filter);
             }
         } else if (schema >= 3 && pitch != 0) {
             auto filter = std::make_shared<AudioFilter>();
@@ -2344,6 +3293,10 @@ private:
     QLabel *videoCanvas = nullptr;
     QLabel *mediaEmptyHint = nullptr;
     QImage sourceFrame;
+    std::unique_ptr<simpli::GpuEffectRenderer> previewGpu;
+    bool previewGpuAttempted = false;
+    quint64 previewRenderRequestId = 0;
+    MediaInfo activeMediaInfo;
     QSlider *speedControl = nullptr;
     QPushButton *audioPlayButton = nullptr;
     QAudioSink *audioSink = nullptr;
@@ -2355,6 +3308,13 @@ private:
     QLabel *timeLabel = nullptr;
     QPushButton *playVideoButton = nullptr;
     QTimer *playbackTimer = nullptr;
+    QFutureWatcher<QImage> *videoFrameWatcher = nullptr;
+    bool audioPreparing = false;
+    quint64 audioPreparationRequestId = 0;
+    QString requestedVideoPath;
+    QString decodedVideoPath;
+    qint64 requestedVideoTimestampUs = 0;
+    qint64 decodedVideoTimestampUs = 0;
     TimelineWidget *timeline = nullptr;
     std::vector<ImportedClip> importedClips;
     std::vector<std::shared_ptr<VideoFilter>> filters;
